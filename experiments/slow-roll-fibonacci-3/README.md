@@ -1,27 +1,38 @@
 # `slow-roll-fibonacci-3`
 
-This experiment uses the [MLIR WebAssembly importer](https://discourse.llvm.org/t/rfc-mlir-dialect-for-webassembly/86758/41) to translate a WebAssembly binary to the `wasmssa` dialect.
+SRF3 runs alongside unchanged SRF2. Its front end uses the
+[MLIR WebAssembly importer](https://discourse.llvm.org/t/rfc-mlir-dialect-for-webassembly/86758/41)
+to import player code as WasmSSA, then uses the shared TowerRuntime to run
+metered player code cooperatively.
 
 ## Running
 
-From the repository root, after building the project, import SRF3's checked-in
-[Fibonacci fixture](fixtures/fib.wasm), copied byte-for-byte from SRF2:
+Run `build/bin/srf3-driver` with no arguments to JIT the checked-in
+[Fibonacci fixture](fixtures/fib.wasm), copied byte-for-byte from SRF2. The
+20-tick game uses LLVM ORC and prints the same numeric rows as SRF2, with a
+budget of **256 instructions per tick**. `--budget=0` skips both starting and
+resuming player code; the user column stays at `-1`. Pass a Wasm file or `-`
+for stdin to override the default fixture. The game entry must take and return
+one `i32`.
+
+## Inspecting the pipeline
 
 ```sh
 build/bin/srf3-driver --stop-after=import experiments/slow-roll-fibonacci-3/fixtures/fib.wasm
+build/bin/srf3-driver --stop-after=llvm-ir experiments/slow-roll-fibonacci-3/fixtures/fib.wasm -o fib.ll
 ```
 
-The pinned LLVM fork imports `@fib` with nested blocks, a loop, and Wasm
-branches. `import` is the default. Use `--stop-after=instrument` to print the
-same WasmSSA with `tower_runtime.charge` and `tower_runtime.checkpoint` markers.
-Straight-line instructions charge before execution and checkpoint afterward,
-regardless of opcode or value type. Every function return is charged,
-including implicit fallthrough and branches imported as `wasmssa.return`.
-The charge is not followed by a checkpoint: returning hands control back to
-the host. Structural `wasmssa.block_return` remains free.
+`--stop-after=import` prints WasmSSA, including the nested blocks and loop in
+`@fib`. `--stop-after=instrument` adds `tower_runtime.charge` and
+`tower_runtime.checkpoint` markers. Straight-line instructions charge before
+execution and checkpoint afterward, regardless of opcode or value type.
+Unlike SRF2, SRF3 charges every function return, including implicit fallthrough
+and branches imported as `wasmssa.return`. A return can spend the last unit
+and finish on the same tick: it hands control back to the host without
+another checkpoint. Structural `wasmssa.block_return` remains free.
 
-The driver reads stdin if the input is omitted or `-`, and writes MLIR to
-stdout unless `-o` names an output file.
+For explicit stops, omitted input or `-` reads stdin. Output goes to stdout
+unless `-o` names a file.
 
 Use `--stop-after=shim` to import, meter, raise, and thread the TowerRuntime
 context through the control-flow graph. This stage replaces the budget markers
@@ -36,6 +47,13 @@ output into `build/bin/jit-calc-opt --raise-metered-wasm`. Add
 without generating the shim. Calls to marked functions are not rewritten and
 are rejected at this stage.
 
-SRF3 does not yet lower to LLVM IR or execute the imported code. Use
-[slow-roll-fibonacci-2](../slow-roll-fibonacci-2) to run the cooperative Fibonacci
-demo.
+`--stop-after=llvm-ir` emits native LLVM IR without running the game. It uses
+the same lowering pipeline as the JIT: TowerRuntime to LLVM, SCF to CF, common
+LLVM conversion, and cast reconciliation. Both shim and LLVM output accept
+`--entry=NAME` (default `fib`) to generate `<NAME>_shim`. The AOT integration
+tests turn the emitted IR into objects with `llc` and link them against
+TowerRuntime; the game regression separately exercises ORC.
+
+This is a native-code experiment for the supported fixtures, not a Wasm
+sandbox. The driver does not bind Wasm host imports, and the pinned binary
+importer does not yet support `select`.

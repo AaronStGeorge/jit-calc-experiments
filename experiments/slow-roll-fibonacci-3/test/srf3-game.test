@@ -1,0 +1,8 @@
+# Compare ORC execution against all 20 numeric rows captured from SRF2.
+# RUN: srf3-driver > %t.game
+# RUN: tail -n +3 %t.game > %t.rows
+# RUN: diff %S/srf2-fibonacci-rows.txt %t.rows
+# RUN: srf3-driver --budget=0 > %t.zero-game
+# RUN: tail -n +3 %t.zero-game > %t.zero-rows
+# RUN: awk '{ printf "%4d%6d\n", $1, -1 }' %S/srf2-fibonacci-rows.txt > %t.zero-expected
+# RUN: diff %t.zero-expected %t.zero-rows

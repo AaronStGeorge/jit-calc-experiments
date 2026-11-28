@@ -1,3 +1,4 @@
+# Lower TowerRuntime ops and thread context types through func/cf conversions.
 add_mlir_conversion_library(TowerRuntimeToLLVM
   TowerRuntimeToLLVM.cpp
 
@@ -11,6 +12,7 @@ add_mlir_conversion_library(TowerRuntimeToLLVM
   Core
 
   LINK_LIBS PUBLIC
+  MLIRFuncTransforms
   MLIRTowerRuntimeDialect
   MLIRLLVMCommonConversion
   MLIRLLVMDialect
