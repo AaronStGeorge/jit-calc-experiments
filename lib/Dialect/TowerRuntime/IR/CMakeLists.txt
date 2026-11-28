@@ -1,3 +1,4 @@
+# Build TowerRuntime IR, including its LLVM pointer-typed load operation.
 add_mlir_dialect_library(MLIRTowerRuntimeDialect
         StandaloneTypes.cpp
         StandaloneDialect.cpp
@@ -13,4 +14,5 @@ add_mlir_dialect_library(MLIRTowerRuntimeDialect
         MLIRIR
         MLIRInferTypeOpInterface
         MLIRFuncDialect
+        MLIRLLVMDialect
         )
