@@ -1,0 +1,10 @@
+# Import the SRF3 fixture, including its outer exit and loop backedge.
+# RUN: srf3-driver --stop-after=import %S/../fixtures/fib.wasm | FileCheck %s --implicit-check-not=tower_runtime --implicit-check-not=shim
+
+# CHECK-LABEL: wasmssa.func exported @fib(
+# CHECK:         {{^    }}wasmssa.block : {
+# CHECK-NEXT:    {{^      }}wasmssa.block : {
+# CHECK:           wasmssa.branch to level 1
+# CHECK:         {{^      }}wasmssa.loop : {
+# CHECK:           wasmssa.branch_if %{{[0-9]+}} to level 0 else ^bb1
+# CHECK-LABEL: wasmssa.memory

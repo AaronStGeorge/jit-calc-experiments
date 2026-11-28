@@ -22,7 +22,7 @@ set(JIT_CALC_EXPERIMENTS_TEST_DEPENDS
 
 list(APPEND JIT_CALC_EXPERIMENTS_TEST_DEPENDS JitCalcUnitTests)
 
-add_lit_testsuite(check-jit-calc-experiments "Running the jit-calc-experiments regression tests"
+add_lit_testsuite(check-jit-calc-core "Running the library regression and unit tests"
         ${CMAKE_CURRENT_BINARY_DIR}
         DEPENDS ${JIT_CALC_EXPERIMENTS_TEST_DEPENDS}
         )

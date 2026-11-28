@@ -6,10 +6,15 @@ cmake --build build --target check-jit-calc-experiments
 ```
 
 ## Where are the tests?
-`jit-calc-experiments` uses LLVM's testing infrastructure.
-It's a little odd frankly.
-`lit` tests are in the `test` directory, and "unit" tests---as LLVM refers to C++ tests using [gtest](https://github.com/google/googletest)---are in the `unittests` directory.
-LLVM cajoles all the tests "unit" and `lit` into the `check-jit-calc-experiments` CMake target by creating an `Unit` subdirectory in the `test` directory that just points at the tests in the `unittests` directory.
+Pass and utility `lit` tests live under `test/`. Experiment-specific `lit`
+tests live with their experiments, like the
+[SRF3 driver tests](../experiments/slow-roll-fibonacci-3/test/). Run just those
+driver tests with `cmake --build build --target check-srf3`.
+
+The [`unittests/`](../unittests/) directory contains C++ tests using
+[gtest](https://github.com/google/googletest). The `test/Unit` lit configuration
+finds the built test executables. `check-jit-calc-experiments` runs all of these
+suites together.
 
 ### what's a `lit` test?
 
