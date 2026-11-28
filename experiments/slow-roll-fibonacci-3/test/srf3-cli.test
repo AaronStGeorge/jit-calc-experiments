@@ -1,0 +1,21 @@
+# Check command-line parsing and equivalent file/stdin import output.
+# RUN: srf3-driver --help | FileCheck %s --check-prefix=HELP
+# RUN: srf3-driver --emit=import %S/../fixtures/fib.wasm -o %t.file
+# RUN: srf3-driver --emit=import < %S/../fixtures/fib.wasm > %t.stdin
+# RUN: srf3-driver --emit=import - -o %t.dash < %S/../fixtures/fib.wasm
+# RUN: diff %t.file %t.stdin
+# RUN: diff %t.file %t.dash
+# RUN: not srf3-driver --emit=bogus 2>&1 | FileCheck %s --check-prefix=STAGE
+# RUN: not srf3-driver --budget=-1 2>&1 | FileCheck %s --check-prefix=NEGATIVE
+# RUN: not srf3-driver --budget=18446744073709551616 2>&1 | FileCheck %s --check-prefix=OVERFLOW
+# RUN: not srf3-driver --emit=import %S/../fixtures/fib.wasm %S/../fixtures/fib.wasm 2>&1 | FileCheck %s --check-prefix=POSITIONAL
+
+# HELP: USAGE: srf3-driver [options] [input.wasm | -]
+# HELP: --budget=
+# HELP: --emit=
+# HELP: --entry=
+# HELP: -o <file>
+# STAGE: for the --emit option: Cannot find option named 'bogus'!
+# NEGATIVE: for the --budget option: '-1' value invalid
+# OVERFLOW: for the --budget option: '18446744073709551616' value invalid
+# POSITIONAL: Too many positional arguments specified!
