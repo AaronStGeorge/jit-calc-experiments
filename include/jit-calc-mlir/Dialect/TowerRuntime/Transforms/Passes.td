@@ -11,9 +11,11 @@ def InstrumentWasmBudget : Pass<"instrument-wasm-budget", "::mlir::wasmssa::Func
 }
 
 def ShimFunction: Pass<"shim-function", "::mlir::ModuleOp"> {
-  let summary = "TODO";
+  let summary = "Generate the native entry point for a player function";
   let description = [{
-    TODO
+    The player function must take !tower_runtime.ctx first. Its shim loads
+    that context and the packed inputs from pointers, calls the player, and
+    writes the results through the output pointer.
   }];
   let dependentDialects = ["LLVM::LLVMDialect"];
   let options = [
@@ -24,6 +26,11 @@ def ShimFunction: Pass<"shim-function", "::mlir::ModuleOp"> {
       /*default=*/"\"\"",
       "If specified, modify `functionToShim` with prefix.">,
   ];
+}
+
+def ThreadTowerRuntimeContext : Pass<"thread-tower-runtime-context", "::mlir::ModuleOp"> {
+  let summary = "Thread a TowerRuntime context through budget markers and CFG edges";
+  let dependentDialects = ["::mlir::towerRuntime::TowerRuntimeDialect"];
 }
 
 #endif // TOWER_RUNTIME_PASS
