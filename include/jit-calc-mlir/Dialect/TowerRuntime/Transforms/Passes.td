@@ -11,9 +11,12 @@ def InstrumentWasmBudget : Pass<"instrument-wasm-budget", "::mlir::wasmssa::Func
 }
 
 def ShimFunction: Pass<"shim-function", "::mlir::ModuleOp"> {
-  let summary = "TODO";
+  let summary = "Generate the native entry point for a player function";
   let description = [{
-    TODO
+    The player function must take and return !tower_runtime.ctx last. Its shim loads
+    that context and the packed inputs from pointers, calls the player, and
+    writes the guest results through the output pointer, discarding the final
+    context result.
   }];
   let dependentDialects = ["LLVM::LLVMDialect"];
   let options = [
@@ -24,6 +27,19 @@ def ShimFunction: Pass<"shim-function", "::mlir::ModuleOp"> {
       /*default=*/"\"\"",
       "If specified, modify `functionToShim` with prefix.">,
   ];
+}
+
+def ThreadTowerRuntimeContext : Pass<"thread-tower-runtime-context", "::mlir::ModuleOp"> {
+  let summary = "Thread a TowerRuntime context through raised Wasm functions and CFG edges";
+  let description = [{
+    Expects raised Wasm with flat function CFGs and direct guest calls. Every
+    definition except a generated initializer receives a trailing context
+    argument and result, even when it has no budget markers. Calls and returns
+    propagate the current context; branches pass it as the last successor
+    operand. External declarations and functions with the initializer attribute
+    retain their ABI. Run before generating the native entry shim.
+  }];
+  let dependentDialects = ["::mlir::towerRuntime::TowerRuntimeDialect"];
 }
 
 #endif // TOWER_RUNTIME_PASS

@@ -2,6 +2,7 @@
 add_mlir_dialect_library(TowerRuntimeTransforms
         CreateShimFunction.cpp
         InstrumentWasmBudget.cpp
+        ThreadTowerRuntimeContext.cpp
 
         ADDITIONAL_HEADER_DIRS
         ${PROJECT_SOURCE_DIR}/include/Dialect/TowerRuntime
@@ -11,6 +12,7 @@ add_mlir_dialect_library(TowerRuntimeTransforms
         MLIRTowerRuntimePassesIncGen
 
         LINK_LIBS PUBLIC
+        MLIRControlFlowInterfaces
         MLIRIR
         MLIRInferTypeOpInterface
         MLIRFuncDialect

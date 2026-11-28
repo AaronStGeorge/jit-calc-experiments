@@ -1,6 +1,10 @@
+// Run Python-translated Wasm fixtures on the native coroutine stack.
+
 #include "TowerRuntime/TowerRuntime.h"
 
 #include "gtest/gtest.h"
+
+#include <array>
 
 namespace {
 // tests for fixtures/simple.c =================================================
@@ -100,5 +104,30 @@ TEST(IntegrationTests, Fib) {
   ASSERT_EQ(output, 987);
 
   free(stack);
+}
+
+// tests for fixtures/return_only.c ============================================
+
+extern "C" void return_only_tick_shim(TowerRuntimeContext *, void *, void *);
+
+TEST(IntegrationTests, ReturnOnlyZeroBudgetYieldsAtEntry) {
+  std::array<uint8_t, 8 * 1024> stack{};
+  CPPTowerRuntimeContext trctx(stack.data(), stack.size(), /*limit=*/0);
+
+  start(&trctx.ctx, return_only_tick_shim, nullptr, nullptr);
+
+  // Return is the only charged instruction. With no budget, entry must yield
+  // before reaching it. The suspended stack remains alive until this test ends.
+  ASSERT_FALSE(swap(/*from=*/trctx.ctx.main, /*to=*/trctx.ctx.thread));
+}
+
+TEST(IntegrationTests, ReturnOnlyFitsBudgetOne) {
+  std::array<uint8_t, 8 * 1024> stack{};
+  CPPTowerRuntimeContext trctx(stack.data(), stack.size(), /*limit=*/1);
+
+  start(&trctx.ctx, return_only_tick_shim, nullptr, nullptr);
+
+  // Spending the last unit on return completes without another checkpoint.
+  ASSERT_TRUE(swap(/*from=*/trctx.ctx.main, /*to=*/trctx.ctx.thread));
 }
 } // namespace

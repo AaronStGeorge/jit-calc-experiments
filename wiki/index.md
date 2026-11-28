@@ -4,4 +4,6 @@
 - [Fabric discovery test record](sources/fabric-discovery-test.md) — evidence from the three-agent test.
 - [LLVM/MLIR revision and build notes](llvm-build.md) — upstream pin, native macOS ARM64 and Linux x86_64 verification, and historical SDK fix.
 - [LLVM `6e144d9` verification record](sources/llvm-6e144d9-verification.md) — test evidence and toolchain details for the current pin.
+- [Comments in compiler passes](pass-comments.md) — explain behavior with small, executed before/after MLIR examples.
+- [Pass-comment style evidence](sources/pass-comment-style.md) — user preferences and the SRF4 handoff about PR #7.
 - [Wiki log](log.md) — chronological record of wiki updates.

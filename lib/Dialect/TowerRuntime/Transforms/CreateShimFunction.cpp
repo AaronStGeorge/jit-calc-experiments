@@ -1,3 +1,5 @@
+// Generate a three-pointer native shim for a player with trailing context.
+
 #include "mlir/Conversion/LLVMCommon/StructBuilder.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -34,15 +36,19 @@ using namespace mlir::towerRuntime;
 
 // Game code calls into generated code using a very general, type erased,
 // C++ interface that looks like:
-//   void start(TowerRuntimeContext* ctx, void* in, void* out);
+//   void entry(TowerRuntimeContext* ctx, void* in, void* out);
 // Our job here is to create a shim function between the general type erased
-// interface to a generated interface that accepts arguments with a known type.
+// interface and a generated interface that accepts arguments with a known type.
 //
-// For example, if the generated entry point has an interface---example is in
-// C++ but, but generated code will be in MLIR---that looks like:
-//   int add(TowerRuntimeContext* ctx, int, int)
-// The C++ game code calling into generated code will be expected to look like
-// this:
+// For example, if the generated entry point has an interface---C++ pseudocode
+// here, but the generated code is MLIR---that looks like:
+//   struct AddResult {
+//     int result;
+//     TowerRuntimeContext ctx;
+//   };
+//   AddResult add(int a, int b, TowerRuntimeContext ctx);
+// The context is a value, passed after the guest arguments and returned after
+// the guest results. The C++ game code calling into generated code looks like:
 //   struct In {
 //     int a;
 //     int b;
@@ -53,25 +59,31 @@ using namespace mlir::towerRuntime;
 //   ...
 //   In in = {.a = 400, .b = 20};
 //   Out out = {.result = -1};
-//   start(&ctx, &in, &out);
-// The shim function we're generating---again written in C++, but it would
-// actually be in MLIR---would will look like:
-//   void add_shim(TowerRuntimeContext *ctx, struct In *in, struct Out *out)
+//   start(&ctx, add_shim, &in, &out);
+// Here start is the runtime's coroutine launcher; add_shim is the generated
+// three-pointer entry point. The shim---again written in C++ pseudocode, but
+// actually generated in MLIR---looks like:
+//   void add_shim(TowerRuntimeContext *ctx, void *rawIn, void *rawOut)
 //   {
+//     auto *in = static_cast<In *>(rawIn);
+//     auto *out = static_cast<Out *>(rawOut);
 //     int a = in->a;
 //     int b = in->b;
-//     int result = add(ctx, a, b);
-//     out->result = result;
+//     AddResult result = add(a, b, *ctx);
+//     out->result = result.result;
 //   }
+// The invocation has finished, so the shim discards result.ctx rather than
+// writing it to the guest output buffer or back through the context pointer.
 // It's all a little gnarly, but game code needs to call into co-routine
 // functions that are hand written in assembly... So doing something else would
 // likely be even more gnarly... Maybe someday it would be worth generating code
 // for all types that could pass through so we don't have to do all this
 // shim-function-packing-unpacking nonsense.
 //
-// TODO: there should be some sort of type checking on the function to shim
-// I'm not sure what the best place to do that is, but it should happen
-// somewhere.
+// The pass checks that the final argument and result are context values.
+// TODO: there should also be type checking for the guest input/output types
+// and their buffer layouts. I'm not sure what the best place to do that is,
+// but it should happen somewhere.
 class CreateShimFunction
     : public towerRuntime::impl::ShimFunctionBase<CreateShimFunction> {
 public:
@@ -103,6 +115,15 @@ public:
       return;
     }
     auto funcToShim = cast<func::FuncOp>(toShimOp);
+    FunctionType toShimFuncTy = funcToShim.getFunctionType();
+    if (toShimFuncTy.getNumInputs() == 0 ||
+        !isa<ContextType>(toShimFuncTy.getInputs().back()) ||
+        toShimFuncTy.getNumResults() == 0 ||
+        !isa<ContextType>(toShimFuncTy.getResults().back())) {
+      funcToShim.emitOpError(
+          "expected !tower_runtime.ctx as the last argument and result");
+      return signalPassFailure();
+    }
 
     // 1.a. apply prefix if requested
     if (!prefix.empty()) {
@@ -126,37 +147,34 @@ public:
     auto ctxLoad =
         towerRuntime::LoadOp::create(builder, loc, shimFunc.getArgument(0));
 
-    // 3.a. Read arguments from type erased pointer to inputs struct
-    FunctionType toShimFuncTy = funcToShim.getFunctionType();
-    llvm::SmallVector<Value> argsForFuncToShim(toShimFuncTy.getNumInputs());
-    {
-      // First argument will be TowerRuntimeCtx pointer, we can just pass that
-      // through no munging required.
-      argsForFuncToShim[0] = Value(ctxLoad);
-
-      // Other arguments will be read by loading out of type erased inputs
-      // pointer.
-      ArrayRef<Type> nonCtxInputTys = toShimFuncTy.getInputs().slice(1);
-      LLVM::LLVMStructType inStructTy = LLVM::LLVMStructType::getLiteral(
-          builder.getContext(), nonCtxInputTys);
-
-      for (auto [i, inputTy] : llvm::enumerate(nonCtxInputTys)) {
-        auto gepPtr = LLVM::GEPOp::create(builder, loc, ptrTy, inStructTy,
-                                          shimFunc.getArgument(1),
-                                          ArrayRef<LLVM::GEPArg>{0, i});
-        argsForFuncToShim[i + 1] =
-            LLVM::LoadOp::create(builder, loc, inputTy, gepPtr);
-      }
+    // 3.a. Read guest inputs in their original order, then append context.
+    SmallVector<Value> argsForFuncToShim;
+    ArrayRef<Type> nonCtxInputTys = toShimFuncTy.getInputs().drop_back();
+    LLVM::LLVMStructType inStructTy =
+        LLVM::LLVMStructType::getLiteral(builder.getContext(), nonCtxInputTys);
+    for (auto [i, inputTy] : llvm::enumerate(nonCtxInputTys)) {
+      auto gepPtr = LLVM::GEPOp::create(builder, loc, ptrTy, inStructTy,
+                                        shimFunc.getArgument(1),
+                                        ArrayRef<LLVM::GEPArg>{0, i});
+      argsForFuncToShim.push_back(
+          LLVM::LoadOp::create(builder, loc, inputTy, gepPtr));
     }
+    argsForFuncToShim.push_back(ctxLoad);
 
     // 3.b. Create the call into generated function we're creating a shim for.
     auto call = func::CallOp::create(builder, builder.getUnknownLoc(),
                                      funcToShim, argsForFuncToShim);
 
-    // 3.c. Write results to type erased pointer to outputs struct
-    LLVM::LLVMStructType outStructTy = LLVM::LLVMStructType::getLiteral(
-        builder.getContext(), toShimFuncTy.getResults());
-    for (auto [i, result] : llvm::enumerate(call->getResults())) {
+    // Discard the final context while preserving every guest result's index.
+    // A call returning (i32, !tower_runtime.ctx) writes just the i32 to the
+    // output buffer, preserving the native shim's existing ABI.
+    auto results = call.getResults().drop_back();
+
+    // 3.c. Write guest results to the type erased pointer to outputs struct.
+    SmallVector<Type> resultTypes(results.getTypes());
+    LLVM::LLVMStructType outStructTy =
+        LLVM::LLVMStructType::getLiteral(builder.getContext(), resultTypes);
+    for (auto [i, result] : llvm::enumerate(results)) {
       auto gepPtr = LLVM::GEPOp::create(builder, loc, ptrTy, outStructTy,
                                         shimFunc.getArgument(2),
                                         ArrayRef<LLVM::GEPArg>{0, i});
