@@ -23,6 +23,10 @@ the host. Structural `wasmssa.block_return` remains free.
 The driver reads stdin if the input is omitted or `-`, and writes MLIR to
 stdout unless `-o` names an output file.
 
+To raise the instrumented WasmSSA to standard MLIR without lowering the budget
+markers, pipe `srf3-driver --stop-after=instrument` output into
+`build/bin/jit-calc-opt --raise-metered-wasm`.
+
 SRF3 does not yet lower the markers or execute the imported code. Use
 [slow-roll-fibonacci-2](../slow-roll-fibonacci-2) to run the cooperative Fibonacci
 demo.

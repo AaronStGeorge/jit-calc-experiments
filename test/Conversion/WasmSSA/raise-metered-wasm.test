@@ -1,0 +1,74 @@
+# Raise the metered scalar and nested-control fixtures without moving their markers.
+# RUN: jit-calc-opt --instrument-wasm-budget --raise-metered-wasm %S/instrument-wasm-budget.mlir | FileCheck %s --implicit-check-not=wasmssa --implicit-check-not=tower_runtime.charge --implicit-check-not=tower_runtime.checkpoint
+
+# CHECK:       func.func private @"env::observe"(i32)
+# CHECK-LABEL: func.func @scalar(
+# CHECK-SAME:  %[[ARG:.*]]: i32) -> i32 {
+# CHECK-NEXT:    %[[ARG_SLOT:.*]] = memref.alloca() : memref<i32>
+# CHECK-NEXT:    memref.store %[[ARG]], %[[ARG_SLOT]][]
+# CHECK-NEXT:    tower_runtime.checkpoint
+# CHECK-NEXT:    %[[LOCAL:.*]] = memref.alloca() : memref<i32>
+# CHECK-NEXT:    %[[ZERO:.*]] = arith.constant 0 : i32
+# CHECK-NEXT:    memref.store %[[ZERO]], %[[LOCAL]][]
+# CHECK-NEXT:    tower_runtime.charge
+# CHECK-NEXT:    %[[INPUT:.*]] = memref.load %[[ARG_SLOT]][]
+# CHECK-NEXT:    tower_runtime.checkpoint
+# CHECK-NEXT:    tower_runtime.charge
+# CHECK-NEXT:    %[[ONE:.*]] = arith.constant 1 : i32
+# CHECK-NEXT:    tower_runtime.checkpoint
+# CHECK-NEXT:    tower_runtime.charge
+# CHECK-NEXT:    %[[SUM:.*]] = arith.addi %[[INPUT]], %[[ONE]]
+# CHECK-NEXT:    tower_runtime.checkpoint
+# CHECK-NEXT:    tower_runtime.charge
+# CHECK-NEXT:    memref.store %[[SUM]], %[[LOCAL]][]
+# CHECK-NEXT:    tower_runtime.checkpoint
+# CHECK-NEXT:    tower_runtime.charge
+# CHECK-NEXT:    memref.store %[[ONE]], %[[LOCAL]][]
+# CHECK-NEXT:    tower_runtime.checkpoint
+# CHECK-NEXT:    tower_runtime.charge
+# CHECK-NEXT:    %{{.*}} = arith.cmpi sge
+# CHECK:         tower_runtime.checkpoint
+# CHECK-NEXT:    tower_runtime.charge
+# CHECK-NEXT:    %{{.*}} = arith.cmpi slt
+# CHECK:         tower_runtime.checkpoint
+# CHECK-NEXT:    tower_runtime.charge
+# CHECK:         %[[RESULT:.*]] = arith.select
+# CHECK-NEXT:    tower_runtime.checkpoint
+# CHECK-NEXT:    tower_runtime.charge
+# CHECK-NEXT:    call @"env::observe"(%[[RESULT]]) : (i32) -> ()
+# CHECK-NEXT:    tower_runtime.checkpoint
+# CHECK-NEXT:    tower_runtime.charge
+# CHECK-NEXT:    return %[[RESULT]] : i32
+# CHECK-NEXT:  }
+
+# The taken edge targets the checkpoint at the loop header. The non-taken edge
+# starts with a checkpoint and then charges the outward branch separately.
+# CHECK-LABEL: func.func @control(
+# CHECK-SAME:  %[[CONTROL_ARG:.*]]: i32) {
+# CHECK-NEXT:    %[[SLOT:.*]] = memref.alloca() : memref<i32>
+# CHECK-NEXT:    memref.store %[[CONTROL_ARG]], %[[SLOT]][]
+# CHECK-NEXT:    tower_runtime.checkpoint
+# CHECK-NEXT:    cf.br ^[[OUTER:bb[0-9]+]]
+# CHECK-NEXT:  ^[[OUTER]]:
+# CHECK-NEXT:    tower_runtime.checkpoint
+# CHECK-NEXT:    cf.br ^[[LOOP:bb[0-9]+]]
+# CHECK-NEXT:  ^[[LOOP]]:
+# CHECK-NEXT:    tower_runtime.checkpoint
+# CHECK-NEXT:    tower_runtime.charge
+# CHECK-NEXT:    %[[COND:.*]] = memref.load %[[SLOT]][]
+# CHECK-NEXT:    tower_runtime.checkpoint
+# CHECK-NEXT:    tower_runtime.charge
+# CHECK-NEXT:    %[[ZERO:.*]] = arith.constant 0 : i32
+# CHECK-NEXT:    %[[FLAG:.*]] = arith.cmpi ne, %[[COND]], %[[ZERO]]
+# CHECK-NEXT:    cf.cond_br %[[FLAG]], ^[[LOOP]], ^[[FALSE:bb[0-9]+]]
+# CHECK-NEXT:  ^[[FALSE]]:
+# CHECK-NEXT:    tower_runtime.checkpoint
+# CHECK-NEXT:    tower_runtime.charge
+# CHECK-NEXT:    cf.br ^[[EXIT:bb[0-9]+]]
+# CHECK-NEXT:  ^{{bb[0-9]+}}:
+# CHECK-NEXT:    tower_runtime.checkpoint
+# CHECK-NEXT:    cf.br ^[[EXIT]]
+# CHECK-NEXT:  ^[[EXIT]]:
+# CHECK-NEXT:    tower_runtime.checkpoint
+# CHECK-NEXT:    tower_runtime.charge
+# CHECK-NEXT:    return
