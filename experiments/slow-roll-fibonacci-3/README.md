@@ -61,6 +61,14 @@ LLVM conversion, and cast reconciliation. Both shim and LLVM output accept
 tests turn the emitted IR into objects with `llc` and link them against
 TowerRuntime; the game regression separately exercises ORC.
 
+The pinned LLVM fork supports untyped `select`. `select` and a Wasm call to a
+host import each cost one budget unit in SRF3. The call checkpoints after the
+host returns, before the next guest instruction; the host body itself is not
+metered. When linking an exported object, bind host imports by their
+`module::name` symbol (for example, `env::observe`). The linked integration test
+uses the [select-and-call fixture](../../unittests/integration/fixtures/select-and-call.wat)
+to check yielding before or after the callback and completion at the exact budget.
+
 This is a native-code experiment for the supported fixtures, not a Wasm
-sandbox. The driver does not bind Wasm host imports, and the pinned binary
-importer does not yet support `select`.
+sandbox. The toy ORC game does not bind Wasm host imports. Typed `select`,
+`nop`, and code in an unreachable tail are outside the pinned importer's subset.

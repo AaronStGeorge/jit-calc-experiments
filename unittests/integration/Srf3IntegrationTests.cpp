@@ -13,8 +13,26 @@ extern "C" void fib_shim(TowerRuntimeContext *, void *, void *);
 extern "C" void inc_shim(TowerRuntimeContext *, void *, void *);
 extern "C" void calls_shim(TowerRuntimeContext *, void *, void *);
 extern "C" void recurse_shim(TowerRuntimeContext *, void *, void *);
+extern "C" void tick_shim(TowerRuntimeContext *, void *, void *);
 
 constexpr int32_t sentinel = -1;
+int32_t observedValue = sentinel;
+unsigned observedCalls = 0;
+
+// Bind the host callback to the module-qualified Wasm import name below.
+extern "C" int32_t observe(int32_t value) {
+  observedValue = value;
+  ++observedCalls;
+  return value + 100;
+}
+
+#ifdef __APPLE__
+extern "C" int32_t observeSrf3(int32_t value) asm("_env::observe");
+extern "C" int32_t observeSrf3(int32_t value) { return observe(value); }
+#else
+// Quote the ELF alias explicitly so GAS does not parse the colons as labels.
+asm(".globl \"env::observe\"\n.set \"env::observe\", observe");
+#endif
 
 // Unlike the game scheduler, this harness can preset the count and observe
 // each raw yield or completion without starting another invocation.
@@ -130,6 +148,39 @@ TEST(Srf3IntegrationTests, RecursiveCallsShareBudget) {
     }
     ASSERT_TRUE(player.resume());
     EXPECT_EQ(player.output, 3);
+  }
+}
+
+TEST(Srf3IntegrationTests, SelectAndHostImportConsumeBudget) {
+  // The select is the fourth charge, the host call is the fifth, and the
+  // return is the sixth. Only the return can finish the tick at the limit.
+  constexpr uint64_t throughSelect = 4;
+  constexpr uint64_t throughCall = 5;
+  constexpr uint64_t throughReturn = 6;
+  for (int32_t condition : {0, 1, -1}) {
+    SCOPED_TRACE(condition);
+    int32_t selected = condition == 0 ? 9 : 7;
+    for (uint64_t budget : {throughSelect, throughCall, throughReturn}) {
+      SCOPED_TRACE(budget);
+      observedCalls = 0;
+      observedValue = sentinel;
+      PlayerRun player(tick_shim, condition, budget);
+      if (budget != throughReturn) {
+        ASSERT_FALSE(player.resume());
+        EXPECT_EQ(player.output, sentinel);
+        if (budget == throughSelect) {
+          EXPECT_EQ(observedCalls, 0u);
+          EXPECT_EQ(observedValue, sentinel);
+        } else {
+          EXPECT_EQ(observedCalls, 1u);
+          EXPECT_EQ(observedValue, selected);
+        }
+      }
+      ASSERT_TRUE(player.resume());
+      EXPECT_EQ(observedCalls, 1u);
+      EXPECT_EQ(observedValue, selected);
+      EXPECT_EQ(player.output, selected + 100);
+    }
   }
 }
 } // namespace
