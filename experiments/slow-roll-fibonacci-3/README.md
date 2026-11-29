@@ -4,19 +4,18 @@ This experiment uses the [MLIR WebAssembly importer](https://discourse.llvm.org/
 
 ## Running
 
-From the repository root, after building the project, try a straight-line
-function. Replace `build` if you configured elsewhere, and use the same prebuilt
-WASM-capable Clang you configured for the build:
+From the repository root, after building the project, import SRF3's checked-in
+[Fibonacci fixture](fixtures/fib.wasm), copied byte-for-byte from SRF2:
 
 ```sh
-tmp=$(mktemp -d)
-printf 'int add(int a, int b) { return a + b; }\n' > "$tmp/add.c"
-"$(brew --prefix llvm)/bin/clang" -O1 --target=wasm32 --no-standard-libraries \
-  -Wl,--export-all -Wl,--no-entry "$tmp/add.c" -o "$tmp/add.wasm"
-build/bin/srf3-translate "$tmp/add.wasm"
+build/bin/srf3-driver --stop-after=import experiments/slow-roll-fibonacci-3/fixtures/fib.wasm
 ```
 
-The output should include `wasmssa.func exported @add` and `wasmssa.add`.
-This is an importer experiment, not a replacement for the Fibonacci pipeline:
-the pinned LLVM importer rejects the Fibonacci fixture's `br` instruction
-(opcode `12`). Use [slow-roll-fibonacci-2](../slow-roll-fibonacci-2) to run that demo.
+The pinned LLVM fork imports `@fib` with nested blocks, a loop, and Wasm
+branches. `import` is currently the only stage and the default. The driver reads
+stdin if the input is omitted or `-`, and writes MLIR to stdout unless `-o` names
+an output file.
+
+SRF3 does not yet meter or execute the imported code. Use
+[slow-roll-fibonacci-2](../slow-roll-fibonacci-2) to run the cooperative Fibonacci
+demo.

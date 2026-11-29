@@ -66,6 +66,9 @@ add_subdirectory(include)
 add_subdirectory(lib)
 add_subdirectory(python)
 add_subdirectory(tools)
+
+# Collect experiment-local suites alongside the library and unit tests.
+umbrella_lit_testsuite_begin(check-jit-calc-experiments)
 add_subdirectory(experiments)
 
 # JIT_CALC_EXPERIMENTS_(SOURCE_DIR|BINARY_DIR) are required by testing build
@@ -75,3 +78,4 @@ set(JIT_CALC_EXPERIMENTS_BINARY_DIR ${PROJECT_BINARY_DIR})
 add_custom_target(JitCalcUnitTests)
 add_subdirectory(unittests)
 add_subdirectory(test)
+umbrella_lit_testsuite_end(check-jit-calc-experiments)
