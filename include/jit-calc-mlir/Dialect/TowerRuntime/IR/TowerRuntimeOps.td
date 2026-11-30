@@ -1,3 +1,5 @@
+// Define TowerRuntime context operations and Wasm instruction-budget markers.
+
 #ifndef TOWERRUNTIME_OPS
 #define TOWERRUNTIME_OPS
 
@@ -47,6 +49,18 @@ def TowerRuntime_IncrementCountOp : TowerRuntime_Op<"increment_count"> {
     let assemblyFormat = [{
         $input attr-dict `:` type($input)
     }];
+}
+
+// Keep these markers context-free until raising exposes the CFG edges. Neither
+// is Pure: removing a marker changes how many instructions run before yielding.
+def TowerRuntime_ChargeOp : TowerRuntime_Op<"charge"> {
+    let summary = "Charge one instruction to the active budget.";
+    let assemblyFormat = "attr-dict";
+}
+
+def TowerRuntime_CheckpointOp : TowerRuntime_Op<"checkpoint"> {
+    let summary = "Yield if the active instruction budget is exhausted.";
+    let assemblyFormat = "attr-dict";
 }
 
 def TowerRuntime_LoadOp : TowerRuntime_Op<"load"> {

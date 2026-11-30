@@ -1,7 +1,14 @@
+// Declare the TowerRuntime passes for player code.
+
 #ifndef TOWER_RUNTIME_PASS
 #define TOWER_RUNTIME_PASS
 
 include "mlir/Pass/PassBase.td"
+
+def InstrumentWasmBudget : Pass<"instrument-wasm-budget", "::mlir::wasmssa::FuncOp"> {
+  let summary = "Insert TowerRuntime instruction-budget markers in WasmSSA";
+  let dependentDialects = ["::mlir::towerRuntime::TowerRuntimeDialect"];
+}
 
 def ShimFunction: Pass<"shim-function", "::mlir::ModuleOp"> {
   let summary = "TODO";

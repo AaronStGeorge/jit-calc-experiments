@@ -1,3 +1,5 @@
+// Register the project and upstream dialects and passes for the MLIR optimizer.
+
 #include "jit-calc-mlir/Conversion/TowerRuntimeToLLVM/TowerRuntimeToLLVM.h"
 #include "jit-calc-mlir/Dialect/TowerRuntime/Transforms/Passes.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"

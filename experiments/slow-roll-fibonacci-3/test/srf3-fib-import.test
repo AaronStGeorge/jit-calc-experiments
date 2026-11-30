@@ -1,5 +1,6 @@
 # Import the SRF3 fixture, including its outer exit and loop backedge.
 # RUN: srf3-driver --stop-after=import %S/../fixtures/fib.wasm | FileCheck %s --implicit-check-not=tower_runtime --implicit-check-not=shim
+# RUN: srf3-driver --stop-after=instrument %S/../fixtures/fib.wasm | FileCheck %s --check-prefix=INSTRUMENT --implicit-check-not=shim
 
 # CHECK-LABEL: wasmssa.func exported @fib(
 # CHECK:         {{^    }}wasmssa.block : {
@@ -8,3 +9,141 @@
 # CHECK:         {{^      }}wasmssa.loop : {
 # CHECK:           wasmssa.branch_if %{{[0-9]+}} to level 0 else ^bb1
 # CHECK-LABEL: wasmssa.memory
+
+# Local declarations and region wrappers are free; each entry gets a checkpoint.
+# INSTRUMENT-LABEL: wasmssa.func exported @fib(
+# INSTRUMENT-NEXT:    tower_runtime.checkpoint
+# INSTRUMENT-NEXT:    %{{.*}} = wasmssa.local of type i32
+# INSTRUMENT-NEXT:    %{{.*}} = wasmssa.local of type i32
+# INSTRUMENT-NEXT:    %{{.*}} = wasmssa.local of type i32
+# INSTRUMENT-NEXT:    %{{.*}} = wasmssa.local of type i32
+# INSTRUMENT-NEXT:    %{{.*}} = wasmssa.local of type i32
+# INSTRUMENT-NEXT:    wasmssa.block : {
+# INSTRUMENT-NEXT:      tower_runtime.checkpoint
+# INSTRUMENT-NEXT:      wasmssa.block : {
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+
+# The guard branches to loop setup or the zero-result path. Branches charge
+# before the transfer and checkpoint at the destination.
+# INSTRUMENT-NEXT:        tower_runtime.charge
+# INSTRUMENT-NEXT:        %{{.*}} = wasmssa.local_get
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+# INSTRUMENT-NEXT:        tower_runtime.charge
+# INSTRUMENT-NEXT:        %{{.*}} = wasmssa.const 1 : i32
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+# INSTRUMENT-NEXT:        tower_runtime.charge
+# INSTRUMENT-NEXT:        %[[HAS_WORK:.*]] = wasmssa.ge_si
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+# INSTRUMENT-NEXT:        tower_runtime.charge
+# INSTRUMENT-NEXT:        wasmssa.branch_if %[[HAS_WORK]] to level 0 else ^[[ZERO:bb[0-9]+]]
+# INSTRUMENT-NEXT:      ^[[ZERO]]:
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+# INSTRUMENT-NEXT:        tower_runtime.charge
+# INSTRUMENT-NEXT:        %{{.*}} = wasmssa.const 0 : i32
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+# INSTRUMENT-NEXT:        tower_runtime.charge
+# INSTRUMENT-NEXT:        wasmssa.local_set
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+# INSTRUMENT-NEXT:        tower_runtime.charge
+# INSTRUMENT-NEXT:        wasmssa.branch to level 1
+# INSTRUMENT-NEXT:      }> ^[[SETUP:bb[0-9]+]]
+
+# Loop setup.
+# INSTRUMENT-NEXT:    ^[[SETUP]]:
+# INSTRUMENT-NEXT:      tower_runtime.checkpoint
+# INSTRUMENT-NEXT:      tower_runtime.charge
+# INSTRUMENT-NEXT:      %{{.*}} = wasmssa.local_get
+# INSTRUMENT-NEXT:      tower_runtime.checkpoint
+# INSTRUMENT-NEXT:      tower_runtime.charge
+# INSTRUMENT-NEXT:      wasmssa.local_set
+# INSTRUMENT-NEXT:      tower_runtime.checkpoint
+# INSTRUMENT-NEXT:      tower_runtime.charge
+# INSTRUMENT-NEXT:      %{{.*}} = wasmssa.const 0 : i32
+# INSTRUMENT-NEXT:      tower_runtime.checkpoint
+# INSTRUMENT-NEXT:      tower_runtime.charge
+# INSTRUMENT-NEXT:      wasmssa.local_set
+# INSTRUMENT-NEXT:      tower_runtime.checkpoint
+# INSTRUMENT-NEXT:      tower_runtime.charge
+# INSTRUMENT-NEXT:      %{{.*}} = wasmssa.const 1 : i32
+# INSTRUMENT-NEXT:      tower_runtime.checkpoint
+# INSTRUMENT-NEXT:      tower_runtime.charge
+# INSTRUMENT-NEXT:      wasmssa.local_set
+# INSTRUMENT-NEXT:      tower_runtime.checkpoint
+
+# The loop header checkpoint also runs when the backedge is taken.
+# INSTRUMENT-NEXT:      wasmssa.loop : {
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+# INSTRUMENT-NEXT:        tower_runtime.charge
+# INSTRUMENT-NEXT:        %{{.*}} = wasmssa.local_get
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+# INSTRUMENT-NEXT:        tower_runtime.charge
+# INSTRUMENT-NEXT:        wasmssa.local_set
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+# INSTRUMENT-NEXT:        tower_runtime.charge
+# INSTRUMENT-NEXT:        %{{.*}} = wasmssa.local_get
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+# INSTRUMENT-NEXT:        tower_runtime.charge
+# INSTRUMENT-NEXT:        %{{.*}} = wasmssa.local_tee
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+# INSTRUMENT-NEXT:        tower_runtime.charge
+# INSTRUMENT-NEXT:        wasmssa.local_set
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+# INSTRUMENT-NEXT:        tower_runtime.charge
+# INSTRUMENT-NEXT:        %{{.*}} = wasmssa.local_get
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+# INSTRUMENT-NEXT:        tower_runtime.charge
+# INSTRUMENT-NEXT:        %{{.*}} = wasmssa.const -1 : i32
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+# INSTRUMENT-NEXT:        tower_runtime.charge
+# INSTRUMENT-NEXT:        %{{.*}} = wasmssa.add
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+# INSTRUMENT-NEXT:        tower_runtime.charge
+# INSTRUMENT-NEXT:        %{{.*}} = wasmssa.local_tee
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+# INSTRUMENT-NEXT:        tower_runtime.charge
+# INSTRUMENT-NEXT:        wasmssa.local_set
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+# INSTRUMENT-NEXT:        tower_runtime.charge
+# INSTRUMENT-NEXT:        %{{.*}} = wasmssa.local_get
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+# INSTRUMENT-NEXT:        tower_runtime.charge
+# INSTRUMENT-NEXT:        wasmssa.local_set
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+# INSTRUMENT-NEXT:        tower_runtime.charge
+# INSTRUMENT-NEXT:        %{{.*}} = wasmssa.local_get
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+# INSTRUMENT-NEXT:        tower_runtime.charge
+# INSTRUMENT-NEXT:        %{{.*}} = wasmssa.local_get
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+# INSTRUMENT-NEXT:        tower_runtime.charge
+# INSTRUMENT-NEXT:        %{{.*}} = wasmssa.add
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+# INSTRUMENT-NEXT:        tower_runtime.charge
+# INSTRUMENT-NEXT:        wasmssa.local_set
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+# INSTRUMENT-NEXT:        tower_runtime.charge
+# INSTRUMENT-NEXT:        %[[REMAINING:.*]] = wasmssa.local_get
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+# INSTRUMENT-NEXT:        tower_runtime.charge
+# INSTRUMENT-NEXT:        wasmssa.branch_if %[[REMAINING]] to level 0 else ^[[FALLTHROUGH:bb[0-9]+]]
+
+# The fallthrough checkpoints without charging the structural block returns.
+# INSTRUMENT-NEXT:      ^[[FALLTHROUGH]]:
+# INSTRUMENT-NEXT:        tower_runtime.checkpoint
+# INSTRUMENT-NEXT:        wasmssa.block_return
+# INSTRUMENT-NEXT:      }> ^[[AFTER_LOOP:bb[0-9]+]]
+# INSTRUMENT-NEXT:    ^[[AFTER_LOOP]]:
+# INSTRUMENT-NEXT:      tower_runtime.checkpoint
+# INSTRUMENT-NEXT:      wasmssa.block_return
+# INSTRUMENT-NEXT:    }> ^[[EXIT:bb[0-9]+]]
+
+# The function return charges without another checkpoint.
+# INSTRUMENT-NEXT:  ^[[EXIT]]:
+# INSTRUMENT-NEXT:    tower_runtime.checkpoint
+# INSTRUMENT-NEXT:    tower_runtime.charge
+# INSTRUMENT-NEXT:    %[[RESULT:.*]] = wasmssa.local_get
+# INSTRUMENT-NEXT:    tower_runtime.checkpoint
+# INSTRUMENT-NEXT:    tower_runtime.charge
+# INSTRUMENT-NEXT:    wasmssa.return %[[RESULT]] : i32
+# INSTRUMENT-NEXT:  }
+# INSTRUMENT-LABEL: wasmssa.memory
