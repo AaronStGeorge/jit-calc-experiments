@@ -40,8 +40,11 @@ srf3_fixture(
 )
 # inc.wasm exports (func (param i32) (result i32) local.get 0 i32.const 1 i32.add).
 srf3_fixture("${CMAKE_CURRENT_SOURCE_DIR}/fixtures/inc.wasm" inc SRF3_INC_OBJECT)
+srf3_fixture("${CMAKE_CURRENT_SOURCE_DIR}/fixtures/select-and-call.wasm"
+    tick SRF3_SELECT_AND_CALL_OBJECT)
+
 add_jit_calc_unittest(Srf3IntegrationTests PARTIAL_SOURCES_INTENDED
     Srf3IntegrationTests.cpp
-    "${SRF3_FIB_OBJECT}" "${SRF3_INC_OBJECT}"
+    "${SRF3_FIB_OBJECT}" "${SRF3_INC_OBJECT}" "${SRF3_SELECT_AND_CALL_OBJECT}"
 )
 target_link_libraries(Srf3IntegrationTests PRIVATE TowerRuntime)
