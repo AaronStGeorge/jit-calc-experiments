@@ -1,0 +1,24 @@
+# Check the shared native/export pipeline on a minimal function and the real fixture.
+# RUN: srf3-driver --stop-after=llvm-ir --entry=inc %S/../../../unittests/integration/fixtures/inc.wasm | FileCheck %s --implicit-check-not=tower_runtime --implicit-check-not=unrealized_conversion_cast
+# RUN: srf3-driver --stop-after=llvm-ir %S/../fixtures/fib.wasm | FileCheck %s --check-prefix=FIB --implicit-check-not=tower_runtime --implicit-check-not=unrealized_conversion_cast
+
+# The entry checkpoint guards all charges. Its over-budget edge swaps from
+# player to host, then zeros the count when the player resumes.
+# CHECK-LABEL: define i32 @inc(
+# CHECK-SAME: { ptr, ptr, i64, i64 } %[[CTX:[0-9]+]], i32 %{{[0-9]+}})
+# CHECK-NOT:  add i64
+# CHECK:      %[[COUNT:[0-9]+]] = extractvalue { ptr, ptr, i64, i64 } %[[CTX]], 2
+# CHECK-NEXT: %[[LIMIT:[0-9]+]] = extractvalue { ptr, ptr, i64, i64 } %[[CTX]], 3
+# CHECK-NEXT: %[[OVER:[0-9]+]] = icmp uge i64 %[[COUNT]], %[[LIMIT]]
+# CHECK-NEXT: br i1 %[[OVER]], label %[[YIELD:[0-9]+]], label %[[CONT:[0-9]+]]
+# CHECK:      [[YIELD]]:
+# CHECK-NEXT: %[[THREAD:[0-9]+]] = extractvalue { ptr, ptr, i64, i64 } %[[CTX]], 1
+# CHECK-NEXT: %[[MAIN:[0-9]+]] = extractvalue { ptr, ptr, i64, i64 } %[[CTX]], 0
+# CHECK-NEXT: call i1 @swap(ptr %[[THREAD]], ptr %[[MAIN]])
+# CHECK-NEXT: insertvalue { ptr, ptr, i64, i64 } %[[CTX]], i64 0, 2
+# CHECK-NEXT: br label %[[CONT]]
+# CHECK:      [[CONT]]:
+# CHECK:      add i64 {{[^,]+}}, 1
+
+# FIB:       @llvm.global_ctors = appending global {{.*}}ptr @"memory::initializer"
+# FIB-LABEL: define void @fib_shim(ptr
