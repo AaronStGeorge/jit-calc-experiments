@@ -1,1 +1,2 @@
 add_subdirectory(TowerRuntimeToLLVM)
+add_subdirectory(WasmSSAToTowerRuntime)
