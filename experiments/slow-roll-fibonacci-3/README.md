@@ -23,10 +23,19 @@ the host. Structural `wasmssa.block_return` remains free.
 The driver reads stdin if the input is omitted or `-`, and writes MLIR to
 stdout unless `-o` names an output file.
 
-To raise the instrumented WasmSSA to standard MLIR without lowering the budget
-markers, pipe `srf3-driver --stop-after=instrument` output into
-`build/bin/jit-calc-opt --raise-metered-wasm`.
+Use `--stop-after=shim` to import, meter, raise, and thread the TowerRuntime
+context through the control-flow graph. This stage replaces the budget markers
+with `increment_count` and `check_swap`, then adds `@fib_shim` using the shared
+shim pass. The shim takes three pointers (context, inputs, outputs) and calls
+`@fib` with the context first. External declarations and calls to them are
+unchanged.
 
-SRF3 does not yet lower the markers or execute the imported code. Use
+To inspect the intermediate stages separately, pipe `--stop-after=instrument`
+output into `build/bin/jit-calc-opt --raise-metered-wasm`. Add
+`--thread-tower-runtime-context` to replace the markers and thread the context
+without generating the shim. Calls to marked functions are not rewritten and
+are rejected at this stage.
+
+SRF3 does not yet lower to LLVM IR or execute the imported code. Use
 [slow-roll-fibonacci-2](../slow-roll-fibonacci-2) to run the cooperative Fibonacci
 demo.
