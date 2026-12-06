@@ -26,4 +26,16 @@ def TowerRuntimeToLLVMConversionPass : Pass<"convert-tower-runtime-to-llvm", "Mo
   ];
 }
 
+def RaiseMeteredWasm : Pass<"raise-metered-wasm", "::mlir::ModuleOp"> {
+  let summary = "Raise WasmSSA to standard dialects while preserving budget markers";
+  let dependentDialects = [
+    "::mlir::arith::ArithDialect",
+    "::mlir::cf::ControlFlowDialect",
+    "::mlir::func::FuncDialect",
+    "::mlir::math::MathDialect",
+    "::mlir::memref::MemRefDialect",
+    "::mlir::towerRuntime::TowerRuntimeDialect",
+  ];
+}
+
 #endif // JIT_CALC_EXPERIMENTS_CONVERSION_PASSES
