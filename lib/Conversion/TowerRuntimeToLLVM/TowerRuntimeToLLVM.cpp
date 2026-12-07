@@ -124,7 +124,8 @@ struct LowerCheckSwap : public OpConversionPattern<towerRuntime::CheckSwapOp> {
 
     rewriter.replaceOpWithNewOp<scf::IfOp>(
         op, overBudget,
-        /*thenBuilder=*/[input, swap](OpBuilder &b, Location loc) {
+        /*thenBuilder=*/
+        [input, swap](OpBuilder &b, Location loc) {
           ContextStructBuilder ctx(input);
           // Suspend the player and resume the host.
           Value thread = ctx.threadCtx(b, loc);
@@ -136,7 +137,8 @@ struct LowerCheckSwap : public OpConversionPattern<towerRuntime::CheckSwapOp> {
           ctx.setCount(b, loc, zero);
           scf::YieldOp::create(b, loc, Value(ctx));
         },
-        /*elseBuilder=*/[input](OpBuilder &b, Location loc) {
+        /*elseBuilder=*/
+        [input](OpBuilder &b, Location loc) {
           scf::YieldOp::create(b, loc, input);
         });
     return success();
@@ -233,15 +235,15 @@ struct ConvertFunction : OpConversionPattern<func::FuncOp> {
     const TypeConverter &converter = *getTypeConverter();
     TypeConverter::SignatureConversion signature(op.getNumArguments());
     SmallVector<Type> results;
-    if (failed(converter.convertSignatureArgs(op.getArgumentTypes(),
-                                              signature)) ||
+    if (failed(
+            converter.convertSignatureArgs(op.getArgumentTypes(), signature)) ||
         failed(converter.convertTypes(op.getResultTypes(), results)) ||
-        failed(rewriter.convertRegionTypes(&op.getBody(), converter,
-                                           &signature)))
+        failed(
+            rewriter.convertRegionTypes(&op.getBody(), converter, &signature)))
       return failure();
 
-    auto type = FunctionType::get(op.getContext(), signature.getConvertedTypes(),
-                                  results);
+    auto type = FunctionType::get(op.getContext(),
+                                  signature.getConvertedTypes(), results);
     rewriter.modifyOpInPlace(op, [&] { op.setType(type); });
     return success();
   }
@@ -291,7 +293,13 @@ struct TowerRuntimeToLLVMConversionPass
     target.addLegalDialect<arith::ArithDialect>();
     target.addLegalDialect<scf::SCFDialect>();
     target.addLegalDialect<memref::MemRefDialect>();
-    target.addLegalOp<func::ReturnOp>();
+    // Guest calls return their updated context alongside the guest results.
+    // Convert return operands too, so the returned struct matches the lowered
+    // function signature rather than leaving a context materialization cast.
+    populateReturnOpTypeConversionPattern(patterns, typeConverter);
+    target.addDynamicallyLegalOp<func::ReturnOp>([&](func::ReturnOp op) {
+      return typeConverter.isLegal(op->getOperandTypes());
+    });
 
     patterns.add<ConvertFunction>(typeConverter, context);
     target.addDynamicallyLegalOp<func::FuncOp>([&](func::FuncOp op) {
@@ -311,6 +319,9 @@ struct TowerRuntimeToLLVMConversionPass
       return typeConverter.isLegal(op->getOperandTypes());
     });
     target.addDynamicallyLegalOp<cf::CondBranchOp>([&](cf::CondBranchOp op) {
+      return typeConverter.isLegal(op->getOperandTypes());
+    });
+    target.addDynamicallyLegalOp<cf::SwitchOp>([&](cf::SwitchOp op) {
       return typeConverter.isLegal(op->getOperandTypes());
     });
 

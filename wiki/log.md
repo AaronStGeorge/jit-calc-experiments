@@ -69,3 +69,7 @@ Renamed the static target to `TowerRuntime` and removed the unused shared target
 ## [2026-11-26] verify | Update LLVM to upstream main snapshot
 
 Pinned LLVM/MLIR to upstream `6e144d9` and removed the LLVM C++17 override. Recorded the [native macOS ARM64 and Linux x86_64 verification](sources/llvm-6e144d9-verification.md) and the Linux module-scanner workaround.
+
+## [2026-12-06] ingest | Record preferred pass-comment style
+
+Added the [pass-comment guide](pass-comments.md) and separate [source evidence](sources/pass-comment-style.md) from the user instructions and SRF4 handoff. Comments should explain behavior and invariants beside the implementation, use small before/after MLIR examples, and be checked against actual pass execution. This wiki update records only the comment-style preference.

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Translate SRF2 Wasm into metered MLIR with context-last function and block ABIs.
+
 import argparse
 from abc import ABC
 from dataclasses import dataclass, field
@@ -53,7 +55,8 @@ class Translator(wasm.InstructionVisitor[None]):
         mlir.InsertionPoint
     )  # insertion point at top of function (used for indices to keep them grouped)
     wasm_locals: List[mlir.Value]
-    last_context: tower_runtime.ContextType
+    last_context: mlir.Value
+    result_count: int
     stack: List[mlir.Value] = field(default_factory=list)
     jump_targets: List[mlir.Block] = field(default_factory=list)
     debug: bool = False
@@ -91,12 +94,12 @@ class Translator(wasm.InstructionVisitor[None]):
         """
         Updates generation insertion point + associated state.
 
-        Blocks should always start with check_swap. A jump instruction into the
-        block may have bumped the count over the limit.
+        The final block argument is the context. Blocks should always start
+        with check_swap: a jump may have bumped the count over the limit.
         """
         self.block = block
         self.ip = mlir.InsertionPoint(block)
-        self.last_context = block.arguments[0]
+        self.last_context = block.arguments[-1]
         if self.debug:
             tower_runtime.dump(self.last_context, ip=self.ip)
         self.last_context = tower_runtime.check_swap(self.last_context, ip=self.ip)
@@ -127,6 +130,13 @@ class Translator(wasm.InstructionVisitor[None]):
         machine at compile time.
         """
         return self.stack[-1]
+
+    def return_to_caller(self):
+        # Charge the return and propagate that context with the guest results.
+        # Do not yield afterward: a return may finish exactly at the budget.
+        self.last_context = tower_runtime.increment_count(self.last_context, ip=self.ip)
+        results = list(reversed([self.pop() for _ in range(self.result_count)]))
+        func.return_(results + [self.last_context], ip=self.ip)
 
     def binary(self, op_func: Callable[[mlir.Value, mlir.Value], mlir.Value]):
         """
@@ -276,13 +286,15 @@ class Translator(wasm.InstructionVisitor[None]):
             last_context=self.last_context,
             jump_targets=jump_targets,
             functions=self.functions,
+            result_count=self.result_count,
             debug=self.debug,
         )
 
         for block_instruction in instructions:
             block_instruction.accept(translator)
-
-        if not is_terminator(instructions[-1]):
+            if is_terminator(block_instruction):
+                break
+        else:
             cf.br([translator.last_context], block_after, ip=translator.ip)
 
         self.move_ip_to_block(block_after)
@@ -435,7 +447,7 @@ class Translator(wasm.InstructionVisitor[None]):
             self.push(result)
 
     def visit_wasm_return(self, instruction: wasm.wasm_return) -> None:
-        func.return_([self.pop()], ip=self.ip)
+        self.return_to_caller()
 
     @wrap_with_increment_and_check_swap
     def visit_i32_lt_s(self, instruction: wasm.i32_lt_s) -> None:
@@ -529,13 +541,15 @@ def compile_wasm(wasm_module: wasm.Module, debug: bool) -> mlir.Module:
 
         # compile defined functions
         for wasm_func in defined_functions:
-            # stitch in additional first argument of type tower_runtime.ctx
-            input_types = [tower_runtime.ContextType.get()] + wasm_func.inputs
+            # Guest arguments/results retain their positions. The context is
+            # last on both sides, including context-only returns for void Wasm.
+            context_type = tower_runtime.ContextType.get()
+            input_types = wasm_func.inputs + [context_type]
             mlir_func = func.FuncOp(
                 name=wasm_func.name,
                 type=mlir.FunctionType.get(
                     inputs=input_types,
-                    results=wasm_func.results,
+                    results=wasm_func.results + [context_type],
                 ),
                 visibility="private",
                 ip=ip,
@@ -544,7 +558,7 @@ def compile_wasm(wasm_module: wasm.Module, debug: bool) -> mlir.Module:
             index_ip = mlir.InsertionPoint.at_block_begin(entry_block)
             indices = [arith.ConstantOp.create_index(0, ip=index_ip)]
             ip = mlir.InsertionPoint(entry_block)
-            ctx_argument, *function_arguments = mlir_func.entry_block.arguments
+            *function_arguments, ctx_argument = mlir_func.entry_block.arguments
             # Create stack storage and store all local variables for a function.
             #
             # From the wasm spec: "The index space for locals is only accessible
@@ -585,14 +599,19 @@ def compile_wasm(wasm_module: wasm.Module, debug: bool) -> mlir.Module:
                 # definitions in the same index space."
                 functions=imported_functions + defined_functions,
                 last_context=ctx_argument,
+                result_count=len(wasm_func.results),
                 debug=debug,
             )
+            # Guard the first instruction, including a return-only function.
+            translator.move_ip_to_block(entry_block)
             for instr in wasm_func.code.expr.instructions:
                 instr.accept(translator)
-
-            # add return if there is one
-            if wasm_func.results:
-                func.ReturnOp([translator.pop()], ip=translator.ip)
+                if is_terminator(instr):
+                    break
+            else:
+                # With no explicit terminator, emit the implicit return. A
+                # Wasm return already emitted its results and context.
+                translator.return_to_caller()
 
         return mlir_module
 

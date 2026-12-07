@@ -10,10 +10,12 @@ fixture(simple fixtures/simple.c)
 fixture(add fixtures/add.c)
 fixture(simple_cond fixtures/simple_cond.c)
 fixture(fib fixtures/fib.c)
+fixture(return_only fixtures/return_only.c)
 target_link_libraries(IntegrationTests PRIVATE
     simple
     add
     simple_cond
     fib
+    return_only
     TowerRuntime
 )

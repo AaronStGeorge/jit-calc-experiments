@@ -1,6 +1,7 @@
-# Import the SRF3 fixture, including its outer exit and loop backedge.
+# Import, instrument, and prepare a shim for the checked-in SRF3 fixture.
 # RUN: srf3-driver --stop-after=import %S/../fixtures/fib.wasm | FileCheck %s --implicit-check-not=tower_runtime --implicit-check-not=shim
 # RUN: srf3-driver --stop-after=instrument %S/../fixtures/fib.wasm | FileCheck %s --check-prefix=INSTRUMENT --implicit-check-not=shim
+# RUN: srf3-driver --stop-after=shim %S/../fixtures/fib.wasm | FileCheck %s --check-prefix=SHIM --implicit-check-not=wasmssa --implicit-check-not=tower_runtime.charge --implicit-check-not=tower_runtime.checkpoint
 
 # CHECK-LABEL: wasmssa.func exported @fib(
 # CHECK:         {{^    }}wasmssa.block : {
@@ -147,3 +148,18 @@
 # INSTRUMENT-NEXT:    wasmssa.return %[[RESULT]] : i32
 # INSTRUMENT-NEXT:  }
 # INSTRUMENT-LABEL: wasmssa.memory
+
+# SHIM-LABEL: func.func @fib_shim(
+# SHIM-SAME:    %[[RAW_CTX:arg[0-9]+]]: !llvm.ptr, %[[IN:arg[0-9]+]]: !llvm.ptr, %[[OUT:arg[0-9]+]]: !llvm.ptr) {
+# SHIM-NEXT:    %[[CTX:[0-9]+]] = tower_runtime.load %[[RAW_CTX]] : !llvm.ptr
+# SHIM-NEXT:    %[[IN_FIELD:[0-9]+]] = llvm.getelementptr %[[IN]][0, 0] : (!llvm.ptr) -> !llvm.ptr, !llvm.struct<(i32)>
+# SHIM-NEXT:    %[[INPUT:[0-9]+]] = llvm.load %[[IN_FIELD]] : !llvm.ptr -> i32
+# SHIM-NEXT:    %[[CALL:[0-9]+]]:2 = call @fib(%[[INPUT]], %[[CTX]]) : (i32, !tower_runtime.ctx) -> (i32, !tower_runtime.ctx)
+# SHIM-NEXT:    %[[OUT_FIELD:[0-9]+]] = llvm.getelementptr %[[OUT]][0, 0] : (!llvm.ptr) -> !llvm.ptr, !llvm.struct<(i32)>
+# SHIM-NEXT:    llvm.store %[[CALL]]#0, %[[OUT_FIELD]] : i32, !llvm.ptr
+# SHIM-NEXT:    return
+# SHIM-NEXT:  }
+# SHIM-LABEL: func.func @fib(
+# SHIM-SAME:    %{{arg[0-9]+}}: i32, %[[FIB_CTX:arg[0-9]+]]: !tower_runtime.ctx) -> (i32, !tower_runtime.ctx) {
+# SHIM:         tower_runtime.check_swap %[[FIB_CTX]] : !tower_runtime.ctx
+# SHIM:         tower_runtime.increment_count

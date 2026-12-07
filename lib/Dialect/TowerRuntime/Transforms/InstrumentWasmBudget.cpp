@@ -27,8 +27,9 @@ public:
 
         builder.setInsertionPoint(&op);
         ChargeOp::create(builder, op.getLoc());
-        // A terminator can't be followed by a checkpoint here. A transfer
-        // checks at its destination; a function return finishes the invocation.
+        // A terminator can't be followed by a checkpoint here. Branches check
+        // at their destination. Returns reach the caller's post-call check,
+        // or finish the invocation when returning from the entry function.
         if (!op.hasTrait<OpTrait::IsTerminator>()) {
           builder.setInsertionPointAfter(&op);
           CheckpointOp::create(builder, op.getLoc());
