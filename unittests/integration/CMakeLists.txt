@@ -50,9 +50,13 @@ srf3_fixture(
     "${PROJECT_SOURCE_DIR}/experiments/slow-roll-fibonacci-3/fixtures/guest-recursion.wasm"
     recurse SRF3_RECURSION_OBJECT
 )
+srf3_fixture("${CMAKE_CURRENT_SOURCE_DIR}/fixtures/select-and-call.wasm"
+    tick SRF3_SELECT_AND_CALL_OBJECT)
+
 add_jit_calc_unittest(Srf3IntegrationTests PARTIAL_SOURCES_INTENDED
     Srf3IntegrationTests.cpp
     "${SRF3_FIB_OBJECT}" "${SRF3_INC_OBJECT}"
     "${SRF3_CALLS_OBJECT}" "${SRF3_RECURSION_OBJECT}"
+    "${SRF3_SELECT_AND_CALL_OBJECT}"
 )
 target_link_libraries(Srf3IntegrationTests PRIVATE TowerRuntime)
