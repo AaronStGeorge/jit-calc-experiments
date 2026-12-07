@@ -1,7 +1,7 @@
 # Import, instrument, and prepare a shim for the checked-in SRF3 fixture.
-# RUN: srf3-driver --stop-after=import %S/../fixtures/fib.wasm | FileCheck %s --implicit-check-not=tower_runtime --implicit-check-not=shim
-# RUN: srf3-driver --stop-after=instrument %S/../fixtures/fib.wasm | FileCheck %s --check-prefix=INSTRUMENT --implicit-check-not=shim
-# RUN: srf3-driver --stop-after=shim %S/../fixtures/fib.wasm | FileCheck %s --check-prefix=SHIM --implicit-check-not=wasmssa --implicit-check-not=tower_runtime.charge --implicit-check-not=tower_runtime.checkpoint
+# RUN: srf3-driver --emit=import %S/../fixtures/fib.wasm | FileCheck %s --implicit-check-not=tower_runtime --implicit-check-not=shim
+# RUN: srf3-driver --emit=instrument %S/../fixtures/fib.wasm | FileCheck %s --check-prefix=INSTRUMENT --implicit-check-not=shim
+# RUN: srf3-driver --emit=shim %S/../fixtures/fib.wasm | FileCheck %s --check-prefix=SHIM --implicit-check-not=wasmssa --implicit-check-not=tower_runtime.charge --implicit-check-not=tower_runtime.checkpoint
 
 # CHECK-LABEL: wasmssa.func exported @fib(
 # CHECK:         {{^    }}wasmssa.block : {
