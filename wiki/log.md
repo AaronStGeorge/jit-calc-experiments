@@ -73,3 +73,8 @@ Pinned LLVM/MLIR to upstream `6e144d9` and removed the LLVM C++17 override. Reco
 ## [2026-12-06] ingest | Record preferred pass-comment style
 
 Added the [pass-comment guide](pass-comments.md) and separate [source evidence](sources/pass-comment-style.md) from the user instructions and SRF4 handoff. Comments should explain behavior and invariants beside the implementation, use small before/after MLIR examples, and be checked against actual pass execution. This wiki update records only the comment-style preference.
+
+## 2026-12-08: SRF4 Fibonacci prototype
+
+Added the experiment-local README to the index. The prototype retains the base
+LLVM pin and adds focused tests with each implementation piece.

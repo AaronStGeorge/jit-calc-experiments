@@ -1,9 +1,11 @@
+// Declare runtime transformations and scalar continuation passes.
 #ifndef TOWER_RUNTIME_TOWERRUNTIMEPASSES_H
 #define TOWER_RUNTIME_TOWERRUNTIMEPASSES_H
 
 #include "jit-calc-mlir/Dialect/TowerRuntime/IR/TowerRuntimeDialect.h"
 #include "jit-calc-mlir/Dialect/TowerRuntime/IR/TowerRuntimeOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/Pass.h"
 
 namespace mlir {
@@ -13,5 +15,11 @@ namespace towerRuntime {
 #include "jit-calc-mlir/Dialect/TowerRuntime/Transforms/Passes.h.inc"
 } // namespace towerRuntime
 } // namespace mlir
+
+namespace mlir::srf4 {
+std::unique_ptr<Pass> createVerifyPromotedLocalsPass();
+LogicalResult verifyPromotedLocals(ModuleOp module);
+void registerVerifyPromotedLocalsPass();
+} // namespace mlir::srf4
 
 #endif // TOWER_RUNTIME_TOWERRUNTIMEPASSES_H
