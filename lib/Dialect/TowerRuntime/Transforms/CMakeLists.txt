@@ -4,6 +4,7 @@ add_mlir_dialect_library(TowerRuntimeTransforms
         CPSToFunctions.cpp
         OutlineCPS.cpp
         IdentifyCharges.cpp
+        ContinuationLayout.cpp
         CreateShimFunction.cpp
         InstrumentWasmBudget.cpp
         ThreadTowerRuntimeContext.cpp

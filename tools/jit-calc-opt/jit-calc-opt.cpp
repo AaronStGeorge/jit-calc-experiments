@@ -32,7 +32,9 @@ int main(int argc, char **argv) {
   mlir::srf4::registerOutlineCPSPass();
   mlir::srf4::registerIdentifyChargesPass();
   mlir::srf4::registerFormInstructionCFGPass();
+  mlir::srf4::registerPlanContinuationLayoutsPass();
   mlir::srf4::registerLowerToLLVMPass();
+  mlir::srf4::registerLowerNativeCPSPass();
 
   mlir::DialectRegistry registry;
   registry.insert<mlir::wasm::WasmDialect>();

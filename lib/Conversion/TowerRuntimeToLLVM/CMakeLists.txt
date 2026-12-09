@@ -2,6 +2,7 @@
 add_mlir_conversion_library(TowerRuntimeToLLVM
   TowerRuntimeToLLVM.cpp
   ScalarFunctionsToLLVM.cpp
+  NativeCPS.cpp
 
   ADDITIONAL_HEADER_DIRS
   ${PROJECT_SOURCE_DIR}/include/Conversion/TowerRuntimeToLLVM
@@ -17,6 +18,7 @@ add_mlir_conversion_library(TowerRuntimeToLLVM
   MLIRControlFlowToLLVM
   MLIRFuncToLLVM
   MLIRTransformUtils
+  TowerRuntimeTransforms
   MLIRFuncTransforms
   MLIRTowerRuntimeDialect
   MLIRLLVMCommonConversion

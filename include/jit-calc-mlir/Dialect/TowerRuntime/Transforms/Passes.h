@@ -22,12 +22,15 @@ std::unique_ptr<Pass> createCPSToFunctionsPass();
 std::unique_ptr<Pass> createOutlineCPSPass();
 std::unique_ptr<Pass> createIdentifyChargesPass();
 std::unique_ptr<Pass> createFormInstructionCFGPass();
+std::unique_ptr<Pass> createPlanContinuationLayoutsPass();
 LogicalResult verifyPromotedLocals(ModuleOp module);
+LogicalResult verifyContinuationLayouts(ModuleOp module);
 void registerVerifyPromotedLocalsPass();
 void registerCPSToFunctionsPass();
 void registerOutlineCPSPass();
 void registerIdentifyChargesPass();
 void registerFormInstructionCFGPass();
+void registerPlanContinuationLayoutsPass();
 } // namespace mlir::srf4
 
 #endif // TOWER_RUNTIME_TOWERRUNTIMEPASSES_H

@@ -19,6 +19,8 @@ class Pass;
 namespace mlir::srf4 {
 std::unique_ptr<Pass> createLowerToLLVMPass();
 void registerLowerToLLVMPass();
+std::unique_ptr<Pass> createLowerNativeCPSPass();
+void registerLowerNativeCPSPass();
 } // namespace mlir::srf4
 
 #endif // JIT_CALC_EXPERIMENTS_CONVERSION_TOWERRUNTIMETOLLVM_TOWERRUNTIMETOLLVM_H
