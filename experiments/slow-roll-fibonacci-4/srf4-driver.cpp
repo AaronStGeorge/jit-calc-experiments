@@ -1,4 +1,4 @@
-// Inspect and execute the Fibonacci CPS pipeline stages.
+// Inspect and execute the Fibonacci CPS pipeline and its cooperative game.
 
 #include "Execution.h"
 #include "jit-calc-mlir/Conversion/Passes.h"
@@ -41,6 +41,7 @@
 #include "llvm/TargetParser/Host.h"
 
 #include <array>
+#include <chrono>
 #include <limits>
 #include <optional>
 #include <string>
@@ -63,6 +64,12 @@ enum class Stage {
 enum class Backend { Direct, CPS, Hybrid };
 enum class Granularity { Block, Instruction };
 enum class Dispatch { Fine, Mixed };
+using Clock = std::chrono::steady_clock;
+struct GameOptions {
+  uint64_t budget = 256;
+  std::optional<Clock::time_point> compileStart;
+};
+
 // Select the scalar entry before raising unused declarations into initializers.
 LogicalResult selectEntry(ModuleOp module, StringRef name) {
   auto entry = module.lookupSymbol<wasmssa::FuncOp>(name);
@@ -175,6 +182,8 @@ LogicalResult prepare(ModuleOp module, Stage stage, Backend backend,
   return pm.run(module);
 }
 
+// The pointer-only context boundary avoids calling LLVM aggregate-return ABIs
+// from C++. Both direct and ordinary-CPS entries use this scalar host adapter.
 FailureOr<std::string> addHostAdapter(llvm::Module &module, StringRef entryName,
                                       bool withContext) {
   LLVMContext &context = module.getContext();
@@ -219,12 +228,67 @@ FailureOr<std::string> addHostAdapter(llvm::Module &module, StringRef entryName,
   return adapter->getName().str();
 }
 
+LogicalResult runGame(const srf4_runtime::ProgramDescriptor &program,
+                      const GameOptions &options, raw_ostream &out) {
+  srf4_runtime::InstanceState identity;
+  srf4_runtime::Context context{&identity, 0};
+  std::optional<srf4_runtime::Execution> execution;
+  std::array<int32_t, 20> results;
+  int32_t completed = -1;
+  std::string error;
+  auto start = Clock::now();
+  double compileMilliseconds = options.compileStart
+                                   ? std::chrono::duration<double, std::milli>(
+                                         start - *options.compileStart)
+                                         .count()
+                                   : 0;
+  for (uint32_t tick = 0; tick < results.size(); ++tick) {
+    // A zero tick does not enter even the administrative prefix. A suspended
+    // call retains its original input; only Start sees the current tick.
+    if (options.budget) {
+      srf4_runtime::RunOptions run{.fuel = options.budget};
+      bool ok;
+      if (execution) {
+        ok = execution->resume(run, error);
+      } else {
+        execution.emplace(program, context);
+        ok = execution->start(std::span<const uint32_t>(&tick, 1), run, error);
+      }
+      if (!ok) {
+        errs() << "srf4-driver: " << error << '\n';
+        return failure();
+      }
+      if (execution->state().status == srf4_runtime::Status::Finished) {
+        completed = static_cast<int32_t>(execution->state().result);
+        context = execution->state().context;
+        execution.reset(); // A new invocation starts on a later tick.
+      }
+    }
+    results[tick] = completed;
+  }
+  double runMilliseconds =
+      std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+  out << "Fibonacci game 4!\ngame  user\n";
+  int32_t current = 0, next = 1;
+  for (int32_t result : results) {
+    out << format("%4d%6d\n", current, result);
+    int32_t sum = current + next;
+    current = next;
+    next = sum;
+  }
+  if (options.compileStart)
+    errs() << json::Value(json::Object{{"compile_ms", compileMilliseconds},
+                                       {"run_ms", runMilliseconds}})
+           << '\n';
+  return success();
+}
+
 LogicalResult runNative(std::unique_ptr<llvm::Module> &module,
                         std::unique_ptr<LLVMContext> &context, StringRef entry,
                         uint32_t argument, bool withContext,
                         bool observeContext, StringRef nativeDescriptor,
                         bool statistics, bool step, ArrayRef<uint64_t> budgets,
-
+                        const std::optional<GameOptions> &game,
                         raw_ostream &out) {
   // Keep Module destruction before LLVMContext on pre-JIT failures.
   std::string adapterName;
@@ -253,6 +317,8 @@ LogicalResult runNative(std::unique_ptr<llvm::Module> &module,
                   .toPtr<const srf4_runtime::ProgramDescriptor *>();
   else
     invoke = check(jit->lookup(adapterName));
+  if (game)
+    return runGame(*program, *game, out);
 
   srf4_runtime::InstanceState identity;
   srf4_runtime::Context valueContext{&identity, 0};
@@ -408,7 +474,14 @@ int main(int argc, char **argv) {
   cl::opt<std::string> budgetsText(
       "budgets", cl::desc("Comma-separated u64 budgets for one call"),
       cl::cat(category));
-
+  cl::opt<bool> game("game", cl::desc("Run the 20-tick Fibonacci game"),
+                     cl::init(false), cl::cat(category));
+  cl::opt<std::string> gameBudget("budget",
+                                  cl::desc("Instructions per game tick"),
+                                  cl::init("256"), cl::cat(category));
+  cl::opt<bool> timings("timings",
+                        cl::desc("Report game compile_ms/run_ms on stderr"),
+                        cl::init(false), cl::cat(category));
   cl::opt<std::string> outputFilename("o", cl::desc("Output file"),
                                       cl::init("-"), cl::cat(category));
   cl::opt<std::string> inputFilename(cl::Positional,
@@ -420,9 +493,33 @@ int main(int argc, char **argv) {
   if (!inputFilename.getNumOccurrences())
     inputFilename = SRF4_DEFAULT_WASM;
   bool hasBudgets = budgetsText.getNumOccurrences() != 0;
-  bool metered = hasBudgets;
+  if (game && (argumentText.getNumOccurrences() || hasBudgets || step ||
+               observeContext || statistics)) {
+    errs() << "srf4-driver: --game conflicts with per-call inputs and "
+              "diagnostics\n";
+    return 1;
+  }
+  if (gameBudget.getNumOccurrences() && !game) {
+    errs() << "srf4-driver: --budget requires --game\n";
+    return 1;
+  }
+  if (timings && (!game || stage != Stage::Run)) {
+    errs() << "srf4-driver: --timings requires --game execution\n";
+    return 1;
+  }
+  std::optional<GameOptions> gameOptions;
+  if (game) {
+    gameOptions.emplace();
+    if (StringRef(gameBudget).getAsInteger(10, gameOptions->budget)) {
+      errs() << "srf4-driver: invalid u64 game budget\n";
+      return 1;
+    }
+    if (!dispatch.getNumOccurrences())
+      dispatch = Dispatch::Mixed;
+  }
+  bool metered = game || hasBudgets;
   if (dispatch.getNumOccurrences() && !metered) {
-    errs() << "srf4-driver: --dispatch requires --budgets\n";
+    errs() << "srf4-driver: --dispatch requires --budgets or --game\n";
     return 1;
   }
   if (hasBudgets && step) {
@@ -443,7 +540,9 @@ int main(int argc, char **argv) {
     }
   }
   if (step || metered) {
-    StringRef option = hasBudgets ? "--budgets" : "--step-instructions";
+    StringRef option = game         ? "--game"
+                       : hasBudgets ? "--budgets"
+                                    : "--step-instructions";
     if (backend.getNumOccurrences() && backend != Backend::Hybrid) {
       errs() << "srf4-driver: " << option
              << " conflicts with the selected backend\n";
@@ -469,6 +568,8 @@ int main(int argc, char **argv) {
     errs() << "srf4-driver: invalid i32 argument '" << argumentText << "'\n";
     return 1;
   }
+  if (timings)
+    gameOptions->compileStart = Clock::now();
   std::string error;
   auto input = openInputFile(inputFilename, &error);
   if (!input) {
@@ -520,7 +621,8 @@ int main(int argc, char **argv) {
     else if (failed(runNative(llvmModule, llvmContext, entry,
                               static_cast<uint32_t>(signedArgument),
                               withContext, observeContext, nativeDescriptor,
-                              statistics, step, budgets, output->os())))
+                              statistics, step, budgets, gameOptions,
+                              output->os())))
       return 1;
   } else {
     module->print(output->os());

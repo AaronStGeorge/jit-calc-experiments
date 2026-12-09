@@ -1,0 +1,2 @@
+# Compare the Fibonacci game with SRF3 and the source instruction-count oracle.
+# RUN: %python %S/check.py %srf4_driver %srf3_driver %S/../../../slow-roll-fibonacci-3/fixtures/fib.wasm
