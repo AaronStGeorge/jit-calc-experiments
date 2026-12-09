@@ -119,6 +119,8 @@ LogicalResult BlockOp::verify() {
     return emitOpError(
         "requires yield, cond_yield, or finish as its terminator");
   for (Operation &operation : body.without_terminator()) {
+    if (isa<ChargeOp, CheckpointOp>(operation))
+      continue;
     if (!isSupportedComputation(operation) || operation.getNumRegions() != 0 ||
         operation.getNumSuccessors() != 0 || !isMemoryEffectFree(&operation))
       return operation.emitOpError("CPS bodies require supported regionless, "

@@ -1,4 +1,4 @@
-# Slow roll Fibonacci 4: Outline live scalar continuations
+# Slow roll Fibonacci 4: Reuse SRF3 instruction-budget markers
 
 This experimental slice uses the existing Fibonacci Wasm fixture and the
 LLVM pin from `vibesperimentation`. Guest memory/global accesses, general Wasm
@@ -19,6 +19,10 @@ and transfers forward those payloads.
 
 `--run=direct|cps` compares the prepared CFG with automatically outlined
 ordinary-call functions. Liveness includes values needed by later successors.
+
+The pipeline reuses SRF3 instruction-budget instrumentation and raising.
+Charges receive stable function-local IDs; checkpoints add no instruction cost.
+Markers survive local promotion and are erased before unmetered LLVM execution.
 
 The driver owns entry selection, unreachable-block cleanup, upstream pass
 pipelines, LLVM export, and JIT setup. The first piece adds one library pass,

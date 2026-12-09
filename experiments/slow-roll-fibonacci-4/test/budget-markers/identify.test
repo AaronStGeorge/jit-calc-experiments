@@ -1,0 +1,12 @@
+# Reuse SRF3 instrumentation and raising; only stable charge IDs are SRF4-local.
+# RUN: %jit_calc_opt %S/identify.mlir --pass-pipeline='builtin.module(wasmssa.func(instrument-wasm-budget),srf4-identify-charges,raise-metered-wasm,mem2reg{region-simplify=false})' | FileCheck %s --implicit-check-not=memref. --implicit-check-not=wasmssa.
+# CHECK-LABEL: func.func @inc(
+# CHECK: tower_runtime.checkpoint
+# CHECK-NEXT: tower_runtime.charge {srf4.instruction_id = 0 : i64}
+# CHECK-NEXT: tower_runtime.checkpoint
+# CHECK-NEXT: tower_runtime.charge {srf4.instruction_id = 1 : i64}
+# CHECK: arith.constant 1 : i32
+# CHECK: tower_runtime.charge {srf4.instruction_id = 2 : i64}
+# CHECK-NEXT: {{.*}}arith.addi
+# CHECK: tower_runtime.charge {srf4.instruction_id = 3 : i64}
+# CHECK-NEXT: return
