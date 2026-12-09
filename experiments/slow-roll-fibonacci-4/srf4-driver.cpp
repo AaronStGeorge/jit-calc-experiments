@@ -59,6 +59,7 @@ enum class Stage {
   LLVMIR
 };
 enum class Backend { Direct, CPS };
+enum class Granularity { Block, Instruction };
 // Select the scalar entry before raising unused declarations into initializers.
 LogicalResult selectEntry(ModuleOp module, StringRef name) {
   auto entry = module.lookupSymbol<wasmssa::FuncOp>(name);
@@ -110,7 +111,8 @@ std::unique_ptr<llvm::Module> compileToLLVMIR(ModuleOp module,
 }
 
 LogicalResult prepare(ModuleOp module, Stage stage, Backend backend,
-                      StringRef entry, bool withContext) {
+                      StringRef entry, Granularity granularity,
+                      bool withContext) {
   if (stage == Stage::Import)
     return success();
   if (failed(selectEntry(module, entry)))
@@ -136,6 +138,8 @@ LogicalResult prepare(ModuleOp module, Stage stage, Backend backend,
     options.preserveBudgetMarkers = true;
     pm.addPass(towerRuntime::createThreadTowerRuntimeContext(options));
   }
+  if (granularity == Granularity::Instruction)
+    pm.addPass(srf4::createFormInstructionCFGPass());
   pm.addPass(srf4::createVerifyPromotedLocalsPass());
   if (failed(pm.run(module)))
     return failure();
@@ -262,6 +266,12 @@ int main(int argc, char **argv) {
       cl::values(clEnumValN(Backend::Direct, "direct", "Prepared CFG"),
                  clEnumValN(Backend::CPS, "cps", "Ordinary CPS calls")),
       cl::init(Backend::CPS), cl::cat(category));
+  cl::opt<Granularity> granularity(
+      "granularity", cl::desc("CPS execution unit"),
+      cl::values(clEnumValN(Granularity::Block, "block", "Basic blocks"),
+                 clEnumValN(Granularity::Instruction, "instruction",
+                            "Shared instruction charges")),
+      cl::init(Granularity::Block), cl::cat(category));
 
   cl::opt<std::string> entry("entry", cl::desc("Exported scalar entry"),
                              cl::init("fib"), cl::cat(category));
@@ -314,7 +324,7 @@ int main(int argc, char **argv) {
   if (!module || failed(verify(*module)))
     return 1;
   bool withContext = withContextOption || observeContext;
-  if (failed(prepare(*module, stage, backend, entry, withContext)))
+  if (failed(prepare(*module, stage, backend, entry, granularity, withContext)))
     return 1;
   auto output = openOutputFile(outputFilename, &error);
   if (!output) {
