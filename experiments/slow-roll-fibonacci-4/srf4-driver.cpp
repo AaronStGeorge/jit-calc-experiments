@@ -23,6 +23,7 @@
 #include "mlir/Target/Wasm/WasmImporter.h"
 #include "mlir/Transforms/Passes.h"
 #include "mlir/Transforms/RegionUtils.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Module.h"
@@ -58,7 +59,7 @@ enum class Stage {
   Functions,
   LLVMIR
 };
-enum class Backend { Direct, CPS };
+enum class Backend { Direct, CPS, Hybrid };
 enum class Granularity { Block, Instruction };
 // Select the scalar entry before raising unused declarations into initializers.
 LogicalResult selectEntry(ModuleOp module, StringRef name) {
@@ -92,16 +93,22 @@ std::unique_ptr<llvm::Module> compileToLLVMIR(ModuleOp module,
   if (failed(pm.run(module)))
     return nullptr;
 
+  llvm::StringSet<> nativeSteps;
+  for (auto function : module.getOps<LLVM::LLVMFuncOp>())
+    if (function->hasAttr("srf4.native_step"))
+      nativeSteps.insert(function.getSymName());
   auto llvmModule = translateModuleToLLVMIR(module, llvmContext, "srf4");
   if (!llvmModule)
     return nullptr;
   llvmModule->setTargetTriple(llvm::Triple(llvm::sys::getProcessTriple()));
-  // Exercise ordinary typed calls without optimizer-driven tail conversion.
+  // Typed baseline calls remain deliberately recursive. Uniform native steps
+  // use mandatory tail calls, so they must not inherit the baseline tail ban.
   for (llvm::Function &function : *llvmModule) {
     if (function.isDeclaration())
       continue;
     function.addFnAttr(llvm::Attribute::NoInline);
-    function.addFnAttr("disable-tail-calls", "true");
+    if (!nativeSteps.contains(function.getName()))
+      function.addFnAttr("disable-tail-calls", "true");
   }
   if (llvm::verifyModule(*llvmModule, &llvm::errs())) {
     module.emitError("LLVM verification failed after SRF4 conversion");
@@ -150,12 +157,16 @@ LogicalResult prepare(ModuleOp module, Stage stage, Backend backend,
     return success();
   pm.clear();
   pm.addPass(srf4::createOutlineCPSPass());
+  if (backend == Backend::Hybrid) {
+    pm.addPass(srf4::createPlanContinuationLayoutsPass());
+  }
   if (failed(pm.run(module)))
     return failure();
   if (stage == Stage::CPS)
     return success();
   pm.clear();
-  pm.addPass(srf4::createCPSToFunctionsPass());
+  pm.addPass(backend == Backend::Hybrid ? srf4::createLowerNativeCPSPass()
+                                        : srf4::createCPSToFunctionsPass());
   return pm.run(module);
 }
 
@@ -206,11 +217,16 @@ FailureOr<std::string> addHostAdapter(llvm::Module &module, StringRef entryName,
 LogicalResult runNative(std::unique_ptr<llvm::Module> &module,
                         std::unique_ptr<LLVMContext> &context, StringRef entry,
                         uint32_t argument, bool withContext,
-                        bool observeContext, raw_ostream &out) {
+                        bool observeContext, StringRef nativeDescriptor,
+                        bool statistics, raw_ostream &out) {
   // Retain Module-before-LLVMContext destruction on early validation failures.
-  auto adapter = addHostAdapter(*module, entry, withContext);
-  if (failed(adapter))
-    return failure();
+  std::string adapterName;
+  if (nativeDescriptor.empty()) {
+    auto adapter = addHostAdapter(*module, entry, withContext);
+    if (failed(adapter))
+      return failure();
+    adapterName = *adapter;
+  }
   if (InitializeNativeTarget() || InitializeNativeTargetAsmPrinter()) {
     errs() << "srf4-driver: could not initialize the native LLVM target\n";
     return failure();
@@ -227,14 +243,34 @@ LogicalResult runNative(std::unique_ptr<llvm::Module> &module,
   srf4_runtime::Context valueContext{&identity, 0};
   using Adapter = uint32_t (*)(uint32_t, srf4_runtime::Context *);
   uint32_t result;
-  result =
-      check(jit->lookup(*adapter)).toPtr<Adapter>()(argument, &valueContext);
+  json::Object output;
+  if (!nativeDescriptor.empty()) {
+    auto *program = check(jit->lookup(nativeDescriptor))
+                        .toPtr<const srf4_runtime::ProgramDescriptor *>();
+    // One invocation owns one allocation, reused by all native transfers.
+    std::vector<uint32_t> overflow(program->overflowWords);
+    srf4_runtime::Invocation invocation{
+        valueContext, overflow.empty() ? nullptr : overflow.data()};
+    program->start(&invocation, &argument);
+    if (!invocation.completed) {
+      errs() << "srf4-driver: native invocation did not complete\n";
+      return failure();
+    }
+    result = invocation.result;
+    valueContext = invocation.context;
+    if (statistics) {
+      output["overflow_words"] = program->overflowWords;
+      output["overflow_allocations"] = overflow.empty() ? 0 : 1;
+    }
+  } else {
+    result = check(jit->lookup(adapterName))
+                 .toPtr<Adapter>()(argument, &valueContext);
+  }
   if (valueContext.instance != &identity) {
     errs() << "srf4-driver: returned context changed instance identity\n";
     return failure();
   }
-  json::Object output;
-  if (!observeContext) {
+  if (!observeContext && !statistics) {
     out << result << '\n';
     return success();
   }
@@ -264,7 +300,9 @@ int main(int argc, char **argv) {
   cl::opt<Backend> backend(
       "run", cl::desc("Native execution path"),
       cl::values(clEnumValN(Backend::Direct, "direct", "Prepared CFG"),
-                 clEnumValN(Backend::CPS, "cps", "Ordinary CPS calls")),
+                 clEnumValN(Backend::CPS, "cps", "Ordinary CPS calls"),
+                 clEnumValN(Backend::Hybrid, "hybrid",
+                            "Native continuation dispatch")),
       cl::init(Backend::CPS), cl::cat(category));
   cl::opt<Granularity> granularity(
       "granularity", cl::desc("CPS execution unit"),
@@ -283,6 +321,9 @@ int main(int argc, char **argv) {
   cl::opt<bool> observeContext(
       "observe-context", cl::desc("Report instruction count; implies context"),
       cl::init(false), cl::cat(category));
+  cl::opt<bool> statistics("runtime-stats",
+                           cl::desc("Report overflow allocation"),
+                           cl::init(false), cl::cat(category));
 
   cl::opt<std::string> outputFilename("o", cl::desc("Output file"),
                                       cl::init("-"), cl::cat(category));
@@ -294,6 +335,10 @@ int main(int argc, char **argv) {
     return 1;
   if (!inputFilename.getNumOccurrences())
     inputFilename = SRF4_DEFAULT_WASM;
+  if (statistics && backend != Backend::Hybrid) {
+    errs() << "srf4-driver: --runtime-stats requires --run=hybrid\n";
+    return 1;
+  }
   int64_t signedArgument;
   if (StringRef(argumentText).getAsInteger(10, signedArgument) ||
       signedArgument < std::numeric_limits<int32_t>::min() ||
@@ -323,7 +368,8 @@ int main(int argc, char **argv) {
   SourceMgrDiagnosticHandler diagnostics(source, &context);
   if (!module || failed(verify(*module)))
     return 1;
-  bool withContext = withContextOption || observeContext;
+  bool withContext =
+      withContextOption || observeContext || backend == Backend::Hybrid;
   if (failed(prepare(*module, stage, backend, entry, granularity, withContext)))
     return 1;
   auto output = openOutputFile(outputFilename, &error);
@@ -332,6 +378,13 @@ int main(int argc, char **argv) {
     return 1;
   }
   if (stage == Stage::Run || stage == Stage::LLVMIR) {
+    std::string nativeDescriptor;
+    if (backend == Backend::Hybrid)
+      nativeDescriptor =
+          (*module)
+              ->getAttrOfType<FlatSymbolRefAttr>("srf4.native_descriptor")
+              .getValue()
+              .str();
     auto llvmContext = std::make_unique<LLVMContext>();
     auto llvmModule = compileToLLVMIR(*module, *llvmContext);
     if (!llvmModule)
@@ -340,7 +393,8 @@ int main(int argc, char **argv) {
       llvmModule->print(output->os(), nullptr);
     else if (failed(runNative(llvmModule, llvmContext, entry,
                               static_cast<uint32_t>(signedArgument),
-                              withContext, observeContext, output->os())))
+                              withContext, observeContext, nativeDescriptor,
+                              statistics, output->os())))
       return 1;
   } else {
     module->print(output->os());

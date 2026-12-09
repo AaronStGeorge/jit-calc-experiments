@@ -1,0 +1,5 @@
+# Real Fibonacci payloads use overflow while both native granularities agree.
+# RUN: %python %S/check.py %srf4_driver
+# RUN: srf4-driver --run=hybrid --granularity=instruction --emit=llvm-ir | FileCheck %s --check-prefix=TAIL
+# TAIL: musttail call void
+# TAIL-NEXT: ret void

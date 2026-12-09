@@ -28,6 +28,50 @@ static void eraseInstructionMarkers(ModuleOp module) {
 }
 
 namespace {
+// Native CPS uses ordinary Func calls only as a type-conversion bridge. Once
+// their signatures are concrete, every tagged cycle edge must be the exact
+// same void ABI and immediately return. Host entry calls retain their ordinary
+// call behavior.
+// For example, after standard type conversion a tagged void transfer
+//   llvm.call @dispatch(%inv, %point, %overflow, %a, %b, %ctx)
+//       {srf4.musttail} : (!llvm.ptr, i32, !llvm.ptr, i32, i32,
+//                         !llvm.struct<(ptr, i64)>) -> ()
+//   llvm.return
+// becomes the same call with a mandatory tail-call kind:
+//   llvm.call musttail @dispatch(%inv, %point, %overflow, %a, %b, %ctx)
+//       : (!llvm.ptr, i32, !llvm.ptr, i32, i32,
+//          !llvm.struct<(ptr, i64)>) -> ()
+//   llvm.return
+LogicalResult finalizeNativeTransfers(ModuleOp module) {
+  auto hasAttributes = [](ArrayAttr attributes) {
+    return attributes && llvm::any_of(attributes, [](Attribute attribute) {
+             return !cast<DictionaryAttr>(attribute).empty();
+           });
+  };
+  auto result = module.walk([&](LLVM::CallOp call) -> WalkResult {
+    if (!call->hasAttr("srf4.musttail"))
+      return WalkResult::advance();
+    auto function = call->getParentOfType<LLVM::LLVMFuncOp>();
+    auto ret = dyn_cast_or_null<LLVM::ReturnOp>(call->getNextNode());
+    if (!function || !function->hasAttr("srf4.native_step") || !ret ||
+        ret.getNumOperands() || call.getNumResults() || function.isVarArg() ||
+        function.getFunctionType() != call.getCalleeFunctionType() ||
+        function.getCConv() != call.getCConv() ||
+        hasAttributes(function.getArgAttrsAttr()) ||
+        hasAttributes(function.getResAttrsAttr()) ||
+        hasAttributes(call.getArgAttrsAttr()) ||
+        hasAttributes(call.getResAttrsAttr())) {
+      call.emitError(
+          "native transfer requires the same void ABI and an immediate return");
+      return WalkResult::interrupt();
+    }
+    call.setTailCallKind(LLVM::TailCallKind::MustTail);
+    call->removeAttr("srf4.musttail");
+    return WalkResult::advance();
+  });
+  return failure(result.wasInterrupted());
+}
+
 struct LowerIncrement : OpConversionPattern<towerRuntime::IncrementCountOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult
@@ -98,6 +142,8 @@ struct LowerToLLVMPass : PassWrapper<LowerToLLVMPass, OperationPass<ModuleOp>> {
       remaining.front().emitError("unresolved SRF4 LLVM type conversion");
       return signalPassFailure();
     }
+    if (failed(finalizeNativeTransfers(module)))
+      signalPassFailure();
   }
 };
 } // namespace

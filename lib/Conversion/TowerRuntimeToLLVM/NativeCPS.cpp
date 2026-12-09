@@ -1,0 +1,418 @@
+// Normalize typed CPS to one native tail-call ABI and immutable program tables.
+#include "jit-calc-mlir/Conversion/TowerRuntimeToLLVM/TowerRuntimeToLLVM.h"
+#include "jit-calc-mlir/Dialect/TowerRuntime/IR/TowerRuntimeDialect.h"
+#include "jit-calc-mlir/Dialect/TowerRuntime/IR/TowerRuntimeOps.h"
+#include "jit-calc-mlir/Dialect/TowerRuntime/IR/TowerRuntimeTypes.h"
+#include "jit-calc-mlir/Dialect/TowerRuntime/Transforms/Passes.h"
+#include "jit-calc-mlir/Runtime/Continuation.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/IR/IRMapping.h"
+#include "mlir/IR/SymbolTable.h"
+#include "llvm/ADT/StringMap.h"
+#include <algorithm>
+
+using namespace mlir;
+
+namespace {
+uint32_t unsignedValue(IntegerAttr attribute) {
+  return attribute.getValue().getZExtValue();
+}
+
+struct NativePoint {
+  towerRuntime::PointOp point;
+  func::FuncOp function;
+  uint32_t id, words, flags;
+  uint64_t instructionId;
+};
+
+// Layout verification has already established every index and role. Logical
+// bodies stay typed until the shared LLVM conversion handles their helper CFG.
+class NativeProgram {
+public:
+  NativeProgram(towerRuntime::ProgramOp program, SymbolTable &symbols)
+      : program(program), symbols(symbols), builder(program.getContext()),
+        loc(program.getLoc()),
+        ptr(LLVM::LLVMPointerType::get(program.getContext())),
+        i32(builder.getI32Type()), i64(builder.getI64Type()),
+        context(towerRuntime::ContextType::get(program.getContext())),
+        contextStruct(
+            LLVM::LLVMStructType::getLiteral(program.getContext(), {ptr, i64})),
+        pointStruct(LLVM::LLVMStructType::getLiteral(program.getContext(),
+                                                     {ptr, i32, i32, i64})),
+        stepType(
+            builder.getFunctionType({ptr, i32, ptr, i32, i32, context}, {})) {}
+
+  void lower() {
+    for (auto point :
+         program.getBody().front().getOps<towerRuntime::PointOp>()) {
+      uint32_t words = 0;
+      for (Attribute attr : layout(point))
+        if (auto word = cast<DictionaryAttr>(attr).getAs<IntegerAttr>("word"))
+          words = std::max(words, unsignedValue(word) + 1);
+      uint32_t flags = point->hasAttr("srf4.administrative")
+                           ? srf4_runtime::Administrative
+                           : 0;
+      uint64_t offset = 0;
+      if (auto instruction =
+              point->getAttrOfType<IntegerAttr>("srf4.instruction_id")) {
+        flags |= srf4_runtime::Instruction;
+        offset = instruction.getValue().getZExtValue();
+      }
+      auto function =
+          makeFunction("__step_" + point.getSymName(), stepType, true);
+      pointIndices[point.getSymName()] = points.size();
+      points.push_back(
+          {point, function,
+           unsignedValue(point->getAttrOfType<IntegerAttr>("srf4.point_id")),
+           words, flags, offset});
+    }
+    dispatcher = makeFunction("__dispatch", stepType, true);
+    start =
+        makeFunction("__start", builder.getFunctionType({ptr, ptr}, {}), false);
+    makePointTable();
+    for (auto block : program.getBody().front().getOps<towerRuntime::BlockOp>())
+      lowerBody(block);
+    makeDispatcher();
+    makeStart();
+    makeDescriptor();
+    symbols.erase(program);
+  }
+
+private:
+  ArrayAttr layout(towerRuntime::PointOp point) {
+    return point->getAttrOfType<ArrayAttr>("srf4.layout");
+  }
+  NativePoint &lookup(StringRef name) {
+    return points[pointIndices.lookup(name)];
+  }
+  Value constant(uint64_t value, Type type) {
+    return LLVM::ConstantOp::create(builder, loc, type,
+                                    builder.getIntegerAttr(type, value));
+  }
+  Value castValue(Value value, Type type) {
+    if (value.getType() == type)
+      return value;
+    return UnrealizedConversionCastOp::create(builder, loc, TypeRange{type},
+                                              ValueRange{value})
+        .getResult(0);
+  }
+  Value elementAddress(Value base, Type element, Value index) {
+    return LLVM::GEPOp::create(builder, loc, ptr, element, base,
+                               ValueRange{index});
+  }
+  Value fieldAddress(Value base, uint64_t offset) {
+    return elementAddress(base, builder.getI8Type(), constant(offset, i64));
+  }
+  void storeField(Value base, uint64_t offset, Value value) {
+    LLVM::StoreOp::create(builder, loc, value, fieldAddress(base, offset));
+  }
+  func::FuncOp makeFunction(const Twine &suffix, FunctionType type, bool step) {
+    auto function =
+        func::FuncOp::create(loc, (program.getSymName() + suffix).str(), type);
+    function.setPrivate();
+    if (step)
+      function->setAttr("srf4.native_step", builder.getUnitAttr());
+    symbols.insert(function, Block::iterator(program));
+    return function;
+  }
+  LLVM::GlobalOp makeGlobal(const Twine &suffix, Type type, bool exported) {
+    builder.setInsertionPoint(program);
+    auto global = LLVM::GlobalOp::create(
+        builder, loc, type, true,
+        exported ? LLVM::Linkage::External : LLVM::Linkage::Internal,
+        (program.getSymName() + suffix).str(), Attribute{}, 8);
+    symbols.insert(global);
+    global.getInitializerRegion().push_back(new Block());
+    builder.setInsertionPointToStart(global.getInitializerBlock());
+    return global;
+  }
+  Value functionPointer(func::FuncOp function) {
+    Value reference = func::ConstantOp::create(
+        builder, loc, function.getFunctionType(), function.getSymName());
+    return castValue(reference, ptr);
+  }
+  Value insert(Value aggregate, Value value, int64_t index) {
+    return LLVM::InsertValueOp::create(builder, loc, aggregate, value, index);
+  }
+  void makePointTable() {
+    table =
+        makeGlobal("__points",
+                   LLVM::LLVMArrayType::get(pointStruct, points.size()), false);
+    Value array = LLVM::PoisonOp::create(builder, loc, table.getType());
+    for (const NativePoint &point : points) {
+      Value descriptor = LLVM::PoisonOp::create(builder, loc, pointStruct);
+      descriptor = insert(descriptor, functionPointer(point.function), 0);
+      descriptor = insert(descriptor, constant(point.words, i32), 1);
+      descriptor = insert(descriptor, constant(point.flags, i32), 2);
+      descriptor = insert(descriptor, constant(point.instructionId, i64), 3);
+      array = insert(array, descriptor, point.id);
+    }
+    LLVM::ReturnOp::create(builder, loc, array);
+  }
+  SmallVector<Value> unpack(NativePoint &point) {
+    auto args = point.function.getArguments();
+    SmallVector<Value> words;
+    // All overflow reads happen here, before any body or exit can overwrite
+    // the reusable buffer. Outgoing permutations are therefore parallel copies:
+    // old [a,b] -> new [b,a] loads both a and b before either destination
+    // store.
+    for (unsigned word = 0; word < point.words; ++word)
+      words.push_back(word < 2 ? args[3 + word]
+                               : Value(LLVM::LoadOp::create(
+                                     builder, loc, i32,
+                                     elementAddress(args[2], i32,
+                                                    constant(word - 2, i64)))));
+    SmallVector<Value> values;
+    for (auto [type, attr] : llvm::zip(
+             point.point.getFunctionType().getInputs(), layout(point.point))) {
+      auto role = cast<DictionaryAttr>(attr);
+      if (auto word = role.getAs<IntegerAttr>("word")) {
+        Value value = words[unsignedValue(word)];
+        values.push_back(type == i32 ? value
+                                     : Value(arith::TruncIOp::create(
+                                           builder, loc, type, value)));
+      } else {
+        values.push_back(args[5]);
+      }
+    }
+    return values;
+  }
+  SmallVector<Value> pack(NativePoint &destination, ValueRange values) {
+    SmallVector<Value> words(destination.words);
+    for (auto [value, attr] : llvm::zip(values, layout(destination.point))) {
+      auto role = cast<DictionaryAttr>(attr);
+      auto word = role.getAs<IntegerAttr>("word");
+      if (!word)
+        continue;
+      words[unsignedValue(word)] =
+          value.getType() == i32
+              ? value
+              : Value(arith::ExtUIOp::create(builder, loc, i32, value));
+    }
+    return words;
+  }
+  SmallVector<Value> transferArguments(NativePoint &destination,
+                                       ArrayRef<Value> words, Value ctx,
+                                       Value invocation, Value overflow) {
+    for (unsigned word = 2; word < words.size(); ++word)
+      LLVM::StoreOp::create(
+          builder, loc, words[word],
+          elementAddress(overflow, i32, constant(word - 2, i64)));
+    Value zero = constant(0, i32);
+    return {invocation,
+            constant(destination.id, i32),
+            overflow,
+            words.empty() ? zero : words[0],
+            words.size() < 2 ? zero : words[1],
+            ctx};
+  }
+  void yield(StringRef destinationName, ValueRange values,
+             func::FuncOp function) {
+    // A typed transfer selects the destination's layout, then returns through
+    // the uniform dispatcher. For a two-word destination with numeric ID 1:
+    //
+    // Before:
+    //   tower_runtime.yield @next(%y, %x, %ctx
+    //       : i32, i32, !tower_runtime.ctx)
+    // After (the surrounding native arguments are already available):
+    //   %id = llvm.mlir.constant(1 : i32) : i32
+    //   func.call @dispatch(%inv, %id, %overflow, %y, %x, %ctx)
+    //       {srf4.musttail} : (!llvm.ptr, i32, !llvm.ptr, i32, i32,
+    //                         !tower_runtime.ctx) -> ()
+    //   return
+    //
+    // The inline swap uses SSA operands directly. Wider payloads have already
+    // been packed before this call, with all incoming overflow read at entry.
+    auto &destination = lookup(destinationName);
+    auto arguments =
+        transferArguments(destination, pack(destination, values), values.back(),
+                          function.getArgument(0), function.getArgument(2));
+    auto call = func::CallOp::create(builder, loc, dispatcher, arguments);
+    call->setAttr("srf4.musttail", builder.getUnitAttr());
+    func::ReturnOp::create(builder, loc);
+  }
+  void finish(ValueRange values, func::FuncOp function) {
+    Value invocation = function.getArgument(0);
+    storeField(invocation, offsetof(srf4_runtime::Invocation, context),
+               castValue(values.back(), contextStruct));
+    storeField(invocation, offsetof(srf4_runtime::Invocation, result),
+               values.front());
+    storeField(invocation, offsetof(srf4_runtime::Invocation, completed),
+               constant(1, i32));
+    func::ReturnOp::create(builder, loc);
+  }
+  void lowerBody(towerRuntime::BlockOp body) {
+    auto &point = lookup(body.getPoint());
+    auto function = point.function;
+    Block *entry = function.addEntryBlock();
+    builder.setInsertionPointToEnd(entry);
+    auto values = unpack(point);
+    IRMapping mapping;
+    body.getBody().cloneInto(&function.getBody(), mapping);
+    cf::BranchOp::create(builder, loc, mapping.lookup(&body.getBody().front()),
+                         values);
+    SmallVector<Operation *> exits;
+    for (Block &block : function.getBody())
+      if (isa<towerRuntime::YieldOp, towerRuntime::CondYieldOp,
+              towerRuntime::FinishOp>(block.getTerminator()))
+        exits.push_back(block.getTerminator());
+    for (Operation *exit : exits) {
+      builder.setInsertionPoint(exit);
+      if (auto transfer = dyn_cast<towerRuntime::YieldOp>(exit)) {
+        yield(transfer.getDest(), transfer.getArgs(), function);
+      } else if (auto branch = dyn_cast<towerRuntime::CondYieldOp>(exit)) {
+        auto *trueExit = new Block(), *falseExit = new Block();
+        function.getBody().push_back(trueExit);
+        function.getBody().push_back(falseExit);
+        cf::CondBranchOp::create(builder, loc, branch.getCondition(), trueExit,
+                                 ValueRange{}, falseExit, ValueRange{});
+        builder.setInsertionPointToEnd(trueExit);
+        yield(branch.getTrueDest(), branch.getTrueArgs(), function);
+        builder.setInsertionPointToEnd(falseExit);
+        yield(branch.getFalseDest(), branch.getFalseArgs(), function);
+      } else {
+        finish(cast<towerRuntime::FinishOp>(exit).getValues(), function);
+      }
+      exit->erase();
+    }
+  }
+  void makeDispatcher() {
+    Block *entry = dispatcher.addEntryBlock();
+    auto *lookupBlock = new Block(), *callBlock = new Block(),
+         *trapBlock = new Block();
+    for (Block *block : {lookupBlock, callBlock, trapBlock})
+      dispatcher.getBody().push_back(block);
+    builder.setInsertionPointToEnd(entry);
+    auto args = entry->getArguments();
+    Value valid = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::ult,
+                                        args[1], constant(points.size(), i32));
+    cf::CondBranchOp::create(builder, loc, valid, lookupBlock, ValueRange{},
+                             trapBlock, ValueRange{});
+    builder.setInsertionPointToEnd(lookupBlock);
+    Value tablePointer = LLVM::AddressOfOp::create(builder, loc, table);
+    Value index = arith::ExtUIOp::create(builder, loc, i64, args[1]);
+    Value descriptor = elementAddress(tablePointer, pointStruct, index);
+    Value flags = LLVM::LoadOp::create(
+        builder, loc, i32,
+        fieldAddress(descriptor,
+                     offsetof(srf4_runtime::PointDescriptor, flags)));
+    Value administrative = arith::AndIOp::create(
+        builder, loc, flags, constant(srf4_runtime::Administrative, i32));
+    Value runnable =
+        arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::eq,
+                              administrative, constant(0, i32));
+    cf::CondBranchOp::create(builder, loc, runnable, callBlock, ValueRange{},
+                             trapBlock, ValueRange{});
+    builder.setInsertionPointToEnd(callBlock);
+    Value callee = LLVM::LoadOp::create(builder, loc, ptr, descriptor);
+    auto call = func::CallIndirectOp::create(builder, loc,
+                                             castValue(callee, stepType), args);
+    call->setAttr("srf4.musttail", builder.getUnitAttr());
+    func::ReturnOp::create(builder, loc);
+    builder.setInsertionPointToEnd(trapBlock);
+    LLVM::Trap::create(builder, loc);
+    LLVM::UnreachableOp::create(builder, loc);
+  }
+  void makeStart() {
+    auto &entry = lookup(program.getEntry());
+    Block *block = start.addEntryBlock();
+    builder.setInsertionPointToEnd(block);
+    Value invocation = block->getArgument(0), arguments = block->getArgument(1);
+    Value pair = LLVM::LoadOp::create(builder, loc, contextStruct, invocation);
+    Value ctx = castValue(pair, context);
+    Value overflow = LLVM::LoadOp::create(
+        builder, loc, ptr,
+        fieldAddress(invocation, offsetof(srf4_runtime::Invocation, overflow)));
+    storeField(invocation, offsetof(srf4_runtime::Invocation, completed),
+               constant(0, i32));
+    // Verified entry scalars are i32 guest arguments; context takes no
+    // words. Read all arguments before overflow stores, even if they alias.
+    guestArguments = entry.words;
+    SmallVector<Value> words;
+    for (unsigned word = 0; word < guestArguments; ++word)
+      words.push_back(LLVM::LoadOp::create(
+          builder, loc, i32,
+          elementAddress(arguments, i32, constant(word, i64))));
+    auto incoming = transferArguments(entry, words, ctx, invocation, overflow);
+    // The host wrapper retains one frame. Administrative initialization runs
+    // once through a direct entry call and is never a dispatcher destination.
+    func::CallOp::create(builder, loc,
+                         entry.flags & srf4_runtime::Administrative
+                             ? entry.function
+                             : dispatcher,
+                         incoming);
+    func::ReturnOp::create(builder, loc);
+  }
+  void makeDescriptor() {
+    auto type = LLVM::LLVMStructType::getLiteral(
+        program.getContext(), {ptr, ptr, i32, i32, i32, i32});
+    auto descriptor = makeGlobal("__native_descriptor", type, true);
+    Value value = LLVM::PoisonOp::create(builder, loc, type);
+    value = insert(value, functionPointer(start), 0);
+    value = insert(value, LLVM::AddressOfOp::create(builder, loc, table), 1);
+    value = insert(value, constant(points.size(), i32), 2);
+    value = insert(value,
+                   constant(unsignedValue(program->getAttrOfType<IntegerAttr>(
+                                "srf4.overflow_words")),
+                            i32),
+                   3);
+    value = insert(value, constant(guestArguments, i32), 4);
+    value = insert(value, constant(lookup(program.getEntry()).id, i32), 5);
+    LLVM::ReturnOp::create(builder, loc, value);
+    program->getParentOfType<ModuleOp>()->setAttr(
+        "srf4.native_descriptor",
+        FlatSymbolRefAttr::get(descriptor.getSymNameAttr()));
+  }
+
+  towerRuntime::ProgramOp program;
+  SymbolTable &symbols;
+  OpBuilder builder;
+  Location loc;
+  Type ptr, i32, i64, context;
+  LLVM::LLVMStructType contextStruct, pointStruct;
+  FunctionType stepType;
+  SmallVector<NativePoint> points;
+  llvm::StringMap<size_t> pointIndices;
+  func::FuncOp dispatcher, start;
+  LLVM::GlobalOp table;
+  uint32_t guestArguments = 0;
+};
+
+struct LowerNativeCPSPass
+    : PassWrapper<LowerNativeCPSPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerNativeCPSPass)
+  StringRef getArgument() const final { return "srf4-lower-native-cps"; }
+  StringRef getDescription() const final {
+    return "Normalize CPS to a uniform native tail-call ABI";
+  }
+  void getDependentDialects(DialectRegistry &registry) const final {
+    registry
+        .insert<arith::ArithDialect, cf::ControlFlowDialect, func::FuncDialect,
+                LLVM::LLVMDialect, towerRuntime::TowerRuntimeDialect>();
+  }
+  void runOnOperation() override {
+    ModuleOp module = getOperation();
+    if (failed(srf4::verifyContinuationLayouts(module)))
+      return signalPassFailure();
+    SmallVector<towerRuntime::ProgramOp> programs(
+        module.getOps<towerRuntime::ProgramOp>());
+    if (programs.size() != 1) {
+      module.emitError("native lowering requires exactly one CPS program");
+      return signalPassFailure();
+    }
+    auto program = programs.front();
+    SymbolTable symbols(module);
+    NativeProgram(program, symbols).lower();
+  }
+};
+} // namespace
+
+std::unique_ptr<Pass> mlir::srf4::createLowerNativeCPSPass() {
+  return std::make_unique<LowerNativeCPSPass>();
+}
+void mlir::srf4::registerLowerNativeCPSPass() {
+  PassRegistration<LowerNativeCPSPass>();
+}
