@@ -7,4 +7,9 @@
 - [Comments in compiler passes](pass-comments.md) — explain behavior with small, executed before/after MLIR examples.
 - [Pass-comment style evidence](sources/pass-comment-style.md) — user preferences and the SRF4 handoff about PR #7.
 - [Wiki log](log.md) — chronological record of wiki updates.
-- [SRF4 Fibonacci prototype](../experiments/slow-roll-fibonacci-4/README.md) — implemented scalar preparation and execution stages.
+- [SRF4 scalar blocks and hybrid continuations](../experiments/slow-roll-fibonacci-4/DESIGN.md) — implemented scalar runtime with exact fuel, saved continuations, and affordable high/low dispatch; SIMD remains future work.
+- [Running the SRF4 CPS experiment](../experiments/slow-roll-fibonacci-4/README.md) — Fibonacci game, shared budget markers, saved scalar payloads, and focused execution checks.
+- [SRF4 delivery stack](../experiments/slow-roll-fibonacci-4/DELIVERY.md) — eleven sequential one-commit PRs with independent formatting, builds, and focused tests.
+- [SRF4 implementation plan](../experiments/slow-roll-fibonacci-4/PLAN.md) — Fibonacci preparation, shared SRF3 markers, context, instruction grouping, native continuations, and fuel on the base LLVM pin.
+- [SRF4 CPS outlining slice](../experiments/slow-roll-fibonacci-4/CPS-OUTLINING.md) — scalar preparation and outlining, explicit live payloads, grouped instructions, and typed reference execution.
+- [SRF4 design and validation evidence](sources/srf4-design-evidence.md) — preserved source evidence for CPS, state, native ABI, suspension, fuel, mixed dispatch, and target validation.

@@ -1,54 +1,90 @@
-# Slow roll Fibonacci 4: Select affordable high or low blocks
+# Slow roll Fibonacci 4
 
-This experimental slice uses the existing Fibonacci Wasm fixture and the
-LLVM pin from `vibesperimentation`. Guest memory/global accesses, general Wasm
-conformance, and scale tests are outside its scope.
+SRF4 runs the existing Fibonacci Wasm program as native continuations. It
+preserves live scalar values across pauses, charges exact instruction fuel,
+and chooses affordable high blocks or individual instructions.
+
+The prototype uses the LLVM pin from `vibesperimentation`. It reuses SRF3's
+`charge`/`checkpoint` instrumentation and marker-preserving Wasm raising.
+Instruction identities are function-local charge ordinals, not byte offsets.
+
+The driver assembles the existing import, promotion, LLVM conversion, and JIT
+pipeline. Custom compiler passes live alongside the existing
+[TowerRuntime transforms](../../lib/Dialect/TowerRuntime/Transforms) and
+[LLVM conversions](../../lib/Conversion/TowerRuntimeToLLVM). This directory
+contains the experimental driver, host execution helper, and focused tests.
+The first piece adds only the local-promotion check to the library; later
+pieces introduce the CPS transforms and context-aware LLVM conversion.
+
+## Build and run
+
+Build from the repository root in the existing `build` directory:
 
 ```sh
 cmake --build build --parallel 4
-cmake --build build --target check-srf4
-build/bin/srf4-driver --arg=5
+cmake --build build --target check-jit-calc-experiments --parallel 4
+build/bin/srf4-driver --game
+build/bin/srf4-driver --game --budget=4 --dispatch=fine
+build/bin/srf4-driver --arg=5 --run=direct
+build/bin/srf4-driver --arg=5 --run=cps
+build/bin/srf4-driver --arg=5 --run=hybrid
 ```
 
-The call returns `5`. `--emit=import|raised|promoted|prepared|llvm-ir` inspects
-the implemented stages.
+The individual calls return `5`. The game prints twenty ticks, retains the
+input captured when an invocation starts, and publishes completed results on
+the same tick. A new invocation starts on a later tick. A zero budget executes
+no guest work. The default game budget is 256 and dispatch is mixed.
 
-Explicit CPS programs can be checked and lowered with `jit-calc-opt
---srf4-cps-to-functions`. Points declare ordered inputs, bodies are isolated,
-and transfers forward those payloads.
+`--emit=import|raised|promoted|prepared|cps|functions|llvm-ir` inspects the
+pipeline. `--granularity=instruction` forms one continuation per charge;
+block granularity is retained as an earlier comparison stage. Direct and
+ordinary-call CPS execution provide reference paths for small Fibonacci inputs.
 
-`--run=direct|cps` compares the prepared CFG with automatically outlined
-ordinary-call functions. Liveness includes values needed by later successors.
+## Context and suspended execution
 
-The pipeline reuses SRF3 instruction-budget instrumentation and raising.
-Charges receive stable function-local IDs; checkpoints add no instruction cost.
-Markers survive local promotion and are erased before unmetered LLVM execution.
+`--with-context` threads an immutable context value. `--observe-context`
+also prints its instruction-entry count. With markers present, the shared
+threading pass increments after each retained charge and leaves checkpoints
+for SRF4 to consume. Its default SRF3 behavior is unchanged.
 
-`--with-context` forwards a value context; `--observe-context` also prints its
-instruction-entry count. Shared threading retains the charge before its count
-update, leaving checkpoints for SRF4. Default SRF3 behavior is unchanged.
+```sh
+build/bin/srf4-driver --arg=1 --step-instructions --observe-context
+build/bin/srf4-driver --arg=1 --budgets=0,0,29,1 --observe-context
+build/bin/srf4-driver --arg=5 --budgets=10,1000 --dispatch=mixed --runtime-stats
+```
 
-`--granularity=instruction` groups each charge and its internal helper CFG.
-Administrative entry runs once. The same outliner closes each group over live
-inputs; marker-free helper cycles are rejected.
+Stepping saves before an instruction. Budgeted execution replaces fuel at
+each host tick, resumes the saved payload, and finishes immediately if the
+last instruction consumes the last unit. A schedule may end while suspended.
+The two modes are separate. Saved payload diagnostics contain only live words.
 
-`--run=hybrid` executes native continuations. Two scalar words are inline;
-remaining words use one invocation-owned overflow buffer. Every cycle transfer
-is a mandatory tail call. Start has a pointer-only host ABI.
+Two scalar words travel in native arguments; remaining words use one buffer
+owned by the invocation. Fibonacci itself needs overflow storage. Every native
+block/dispatcher transfer is a mandatory tail call. The host calls only the
+pointer-based Start/Resume wrappers and keeps the code, descriptor, context
+identity, and overflow alive while the invocation is suspended.
 
-`--step-instructions` saves before each instruction and resumes its live
-payload. Code, descriptor, context identity, and overflow outlive every pause.
-Resume rejects invalid state or a point belonging to another program.
+Mixed mode fuses bounded chains of existing instruction bodies. It admits a
+high block only when its complete charge count fits the remaining fuel;
+otherwise the same canonical point executes one instruction. Optional runtime
+statistics show overflow allocation and admitted high entries. `--timings`
+with the game reports compilation and tick-loop time separately on stderr.
 
-`--budgets=0,0,29,1 --arg=1` gives successive replacement budgets to one
-invocation. Zero fuel preserves the pending instruction; the final unit can
-finish immediately. Original input is retained across resumes.
+## Scope and tests
 
-`--dispatch=mixed` with budgets admits bounded high chains when their complete
-cost fits. Otherwise the same canonical point executes one instruction.
-`--runtime-stats` exposes admitted high entries for a small selection check.
+This is a scalar Fibonacci prototype. Guest linear-memory accesses, globals,
+stack/heap objects, guest calls, broad Wasm conformance, SIMD, scheduling
+queues, and scalability stress are outside its scope. Unused memory/global
+declarations in the existing Fibonacci module are discarded before raising.
+Wasm locals still use temporary memrefs during raising and are promoted to SSA.
+Entry selection checks the callable signature without a Fibonacci opcode
+whitelist. The promotion check only reports remaining `memref` operations or
+values; it does not restrict other operations or types.
 
-The driver owns entry selection, unreachable-block cleanup, upstream pass
-pipelines, LLVM export, and JIT setup. The first piece adds one library pass,
-`srf4-verify-promoted-locals`; promotion uses MLIR's existing `mem2reg`. Later pieces
-add their actual CPS and continuation transformations alongside existing passes.
+Tests focus on the Fibonacci result and game policy, plus small IR examples
+for payload forwarding, marker survival, context values, grouping, native
+transfers, suspension, fuel, and high/low selection. The former general Wasm
+corpus and memory/stack/heap tests are not acceptance requirements.
+
+See [the design](DESIGN.md), [pipeline](PLAN.md), [CPS transformation](CPS-OUTLINING.md),
+[delivery pieces](DELIVERY.md), and [historical evidence](../../wiki/sources/srf4-design-evidence.md).
