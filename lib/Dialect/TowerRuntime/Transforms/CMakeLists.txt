@@ -1,5 +1,6 @@
 # Build the MLIR transforms for TowerRuntime player code.
 add_mlir_dialect_library(TowerRuntimeTransforms
+        VerifyPromotedLocals.cpp
         CreateShimFunction.cpp
         InstrumentWasmBudget.cpp
         ThreadTowerRuntimeContext.cpp

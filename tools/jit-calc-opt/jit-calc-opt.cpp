@@ -27,6 +27,7 @@ int main(int argc, char **argv) {
   mlir::jitCalcExperiments::registerConversionPasses();
   mlir::towerRuntime::registerPasses();
   mlir::wasm::registerLowerWasm();
+  mlir::srf4::registerVerifyPromotedLocalsPass();
 
   mlir::DialectRegistry registry;
   registry.insert<mlir::wasm::WasmDialect>();

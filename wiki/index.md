@@ -7,3 +7,4 @@
 - [Comments in compiler passes](pass-comments.md) — explain behavior with small, executed before/after MLIR examples.
 - [Pass-comment style evidence](sources/pass-comment-style.md) — user preferences and the SRF4 handoff about PR #7.
 - [Wiki log](log.md) — chronological record of wiki updates.
+- [SRF4 Fibonacci prototype](../experiments/slow-roll-fibonacci-4/README.md) — implemented scalar preparation and execution stages.

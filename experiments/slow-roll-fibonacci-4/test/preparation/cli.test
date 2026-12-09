@@ -1,0 +1,13 @@
+# The driver prepares real Fibonacci as scalar SSA and executes it directly.
+# RUN: srf4-driver --emit=promoted | FileCheck %s --check-prefix=SSA --implicit-check-not=memref. --implicit-check-not=wasmssa. --implicit-check-not=ub.poison
+# RUN: srf4-driver --run=direct --arg=10 | FileCheck %s --check-prefix=VALUE
+# RUN: not srf4-driver --arg=4294967296 2>&1 | FileCheck %s --check-prefix=ARG
+# RUN: not srf4-driver --entry=missing 2>&1 | FileCheck %s --check-prefix=ENTRY
+# VALUE: 55
+# ARG: invalid i32 argument '4294967296'
+# ENTRY: SRF4 needs a defined exported entry
+
+# SSA-LABEL: func.func @fib(
+# SSA-DAG: cf.cond_br
+# SSA-DAG: arith.addi
+# SSA-DAG: return
