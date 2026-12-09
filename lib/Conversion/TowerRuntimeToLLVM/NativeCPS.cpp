@@ -32,7 +32,8 @@ struct NativePoint {
 // bodies stay typed until the shared LLVM conversion handles their helper CFG.
 class NativeProgram {
 public:
-  NativeProgram(towerRuntime::ProgramOp program, SymbolTable &symbols)
+  NativeProgram(towerRuntime::ProgramOp program, SymbolTable &symbols,
+                bool metered)
       : program(program), symbols(symbols), builder(program.getContext()),
         loc(program.getLoc()),
         ptr(LLVM::LLVMPointerType::get(program.getContext())),
@@ -43,7 +44,8 @@ public:
         pointStruct(LLVM::LLVMStructType::getLiteral(program.getContext(),
                                                      {ptr, i32, i32, i64})),
         stepType(
-            builder.getFunctionType({ptr, i32, ptr, i32, i32, context}, {})) {}
+            builder.getFunctionType({ptr, i32, ptr, i32, i32, context}, {})),
+        metered(metered) {}
 
   void lower() {
     for (auto point :
@@ -76,8 +78,8 @@ public:
         makeFunction("__resume", builder.getFunctionType({ptr}, {}), false);
     descriptor = makeGlobal(
         "__native_descriptor",
-        LLVM::LLVMStructType::getLiteral(program.getContext(),
-                                         {ptr, ptr, ptr, i32, i32, i32, i32}),
+        LLVM::LLVMStructType::getLiteral(
+            program.getContext(), {ptr, ptr, ptr, i32, i32, i32, i32, i32}),
         true);
     makePointTable();
     for (auto block : program.getBody().front().getOps<towerRuntime::BlockOp>())
@@ -135,6 +137,14 @@ private:
     LLVM::Trap::create(builder, loc);
     LLVM::UnreachableOp::create(builder, loc);
     builder.setInsertionPointToEnd(next);
+  }
+  void guardNoDiagnosticStop(Value invocation) {
+    if (!metered)
+      return;
+    Value stop = loadField(
+        invocation, offsetof(srf4_runtime::Invocation, stopAtDispatch), i32);
+    guard(arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::eq, stop,
+                                constant(0, i32)));
   }
   Value lookupRunnablePoint(Value point) {
     guard(arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::ult, point,
@@ -327,10 +337,17 @@ private:
     auto *saveBlock = new Block(), *callBlock = new Block();
     dispatcher.getBody().push_back(saveBlock);
     dispatcher.getBody().push_back(callBlock);
-    Value stop = loadField(
-        args[0], offsetof(srf4_runtime::Invocation, stopAtDispatch), i32);
-    Value shouldStop = arith::CmpIOp::create(
-        builder, loc, arith::CmpIPredicate::ne, stop, constant(0, i32));
+    Value fuel, shouldStop;
+    if (metered) {
+      fuel = loadField(args[0], offsetof(srf4_runtime::Invocation, fuel), i64);
+      shouldStop = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::eq,
+                                         fuel, constant(0, i64));
+    } else {
+      Value stop = loadField(
+          args[0], offsetof(srf4_runtime::Invocation, stopAtDispatch), i32);
+      shouldStop = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::ne,
+                                         stop, constant(0, i32));
+    }
     cf::CondBranchOp::create(builder, loc, shouldStop, saveBlock, ValueRange{},
                              callBlock, ValueRange{});
     builder.setInsertionPointToEnd(saveBlock);
@@ -347,7 +364,8 @@ private:
     //   %suspended = llvm.mlir.constant(2 : i32) : i32
     //   llvm.store %suspended, %statusSlot : i32, !llvm.ptr
     //   return
-    // Resume calls @next directly once; dispatching it first would re-stop.
+    // Diagnostic Resume calls @next directly once. Metered Resume rechecks
+    // fuel through dispatch, so a zero budget preserves the pending point.
     storeField(args[0], offsetof(srf4_runtime::Invocation, point), args[1]);
     storeField(args[0], offsetof(srf4_runtime::Invocation, inline0), args[3]);
     storeField(args[0], offsetof(srf4_runtime::Invocation, inline1), args[4]);
@@ -356,6 +374,17 @@ private:
     setStatus(args[0], srf4_runtime::Status::Suspended);
     func::ReturnOp::create(builder, loc);
     builder.setInsertionPointToEnd(callBlock);
+    if (metered) {
+      // Zero fuel took the save edge without executing the source marker.
+      // The admitted instruction debits one before its trace or guest work:
+      //   %one = llvm.mlir.constant(1 : i64) : i64
+      //   %remaining = arith.subi %fuel, %one : i64
+      //   llvm.store %remaining, %fuelSlot : i64, !llvm.ptr
+      // A return instruction may finish with zero remaining; no extra stop.
+      Value remaining =
+          arith::SubIOp::create(builder, loc, fuel, constant(1, i64));
+      storeField(args[0], offsetof(srf4_runtime::Invocation, fuel), remaining);
+    }
     Value callee = LLVM::LoadOp::create(builder, loc, ptr, target);
     auto call = func::CallIndirectOp::create(builder, loc,
                                              castValue(callee, stepType), args);
@@ -372,6 +401,7 @@ private:
     guard(arith::CmpIOp::create(
         builder, loc, arith::CmpIPredicate::eq, status,
         constant(static_cast<uint32_t>(srf4_runtime::Status::Ready), i32)));
+    guardNoDiagnosticStop(invocation);
     storeField(invocation, offsetof(srf4_runtime::Invocation, program),
                LLVM::AddressOfOp::create(builder, loc, descriptor));
     setStatus(invocation, srf4_runtime::Status::Running);
@@ -413,6 +443,7 @@ private:
         builder, loc, LLVM::ICmpPredicate::eq, owner,
         LLVM::AddressOfOp::create(builder, loc, descriptor));
     guard(arith::AndIOp::create(builder, loc, suspended, matches));
+    guardNoDiagnosticStop(invocation);
     Value point =
         loadField(invocation, offsetof(srf4_runtime::Invocation, point), i32);
     Value target = lookupRunnablePoint(point);
@@ -423,14 +454,19 @@ private:
     Value second =
         loadField(invocation, offsetof(srf4_runtime::Invocation, inline1), i32);
     Value pair = LLVM::LoadOp::create(builder, loc, contextStruct, invocation);
-    Value callee = LLVM::LoadOp::create(builder, loc, ptr, target);
     setStatus(invocation, srf4_runtime::Status::Running);
-    // Resume enters the saved block once, bypassing the stop decision that
-    // saved it. Its next transfer reaches the ordinary dispatcher; leaving
-    // stopAtDispatch set therefore executes exactly one logical block.
-    func::CallIndirectOp::create(builder, loc, castValue(callee, stepType),
-                                 ValueRange{invocation, point, overflow, first,
-                                            second, castValue(pair, context)});
+    SmallVector<Value> incoming{invocation, point,  overflow,
+                                first,      second, castValue(pair, context)};
+    if (metered) {
+      // A replenished budget is checked before the pending instruction.
+      func::CallOp::create(builder, loc, dispatcher, incoming);
+    } else {
+      // Diagnostic Resume enters the saved block once. Its next transfer
+      // reaches dispatch; leaving stopAtDispatch set runs one logical block.
+      Value callee = LLVM::LoadOp::create(builder, loc, ptr, target);
+      func::CallIndirectOp::create(builder, loc, castValue(callee, stepType),
+                                   incoming);
+    }
     func::ReturnOp::create(builder, loc);
   }
   void makeDescriptor() {
@@ -447,6 +483,8 @@ private:
                    4);
     value = insert(value, constant(guestArguments, i32), 5);
     value = insert(value, constant(lookup(program.getEntry()).id, i32), 6);
+    value =
+        insert(value, constant(metered ? srf4_runtime::Metered : 0, i32), 7);
     LLVM::ReturnOp::create(builder, loc, value);
     program->getParentOfType<ModuleOp>()->setAttr(
         "srf4.native_descriptor",
@@ -460,6 +498,7 @@ private:
   Type ptr, i32, i64, context;
   LLVM::LLVMStructType contextStruct, pointStruct;
   FunctionType stepType;
+  bool metered;
   SmallVector<NativePoint> points;
   llvm::StringMap<size_t> pointIndices;
   func::FuncOp dispatcher, start, resume;
@@ -470,6 +509,13 @@ private:
 struct LowerNativeCPSPass
     : PassWrapper<LowerNativeCPSPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerNativeCPSPass)
+  LowerNativeCPSPass() = default;
+  LowerNativeCPSPass(const LowerNativeCPSPass &other) : PassWrapper(other) {}
+  explicit LowerNativeCPSPass(bool enableFuel) { metered = enableFuel; }
+  Option<bool> metered{
+      *this, "metered",
+      llvm::cl::desc("Debit one fuel unit per source instruction"),
+      llvm::cl::init(false)};
   StringRef getArgument() const final { return "srf4-lower-native-cps"; }
   StringRef getDescription() const final {
     return "Normalize CPS to a uniform native tail-call ABI";
@@ -490,14 +536,19 @@ struct LowerNativeCPSPass
       return signalPassFailure();
     }
     auto program = programs.front();
+    if (metered && !program->hasAttr("srf4.instruction_granularity")) {
+      program.emitError(
+          "metered native lowering requires instruction granularity");
+      return signalPassFailure();
+    }
     SymbolTable symbols(module);
-    NativeProgram(program, symbols).lower();
+    NativeProgram(program, symbols, metered).lower();
   }
 };
 } // namespace
 
-std::unique_ptr<Pass> mlir::srf4::createLowerNativeCPSPass() {
-  return std::make_unique<LowerNativeCPSPass>();
+std::unique_ptr<Pass> mlir::srf4::createLowerNativeCPSPass(bool metered) {
+  return std::make_unique<LowerNativeCPSPass>(metered);
 }
 void mlir::srf4::registerLowerNativeCPSPass() {
   PassRegistration<LowerNativeCPSPass>();

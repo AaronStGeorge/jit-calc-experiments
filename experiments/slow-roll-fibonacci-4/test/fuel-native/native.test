@@ -1,0 +1,4 @@
+# Fine fuel stops before pending work and finishes on the last available unit.
+# REQUIRES: wat2wasm
+# RUN: %wat2wasm %S/../instruction-native/steps.wat -o %t.wasm
+# RUN: %python %S/check.py %srf4_driver %t.wasm

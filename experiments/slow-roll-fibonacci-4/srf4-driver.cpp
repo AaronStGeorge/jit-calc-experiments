@@ -120,7 +120,7 @@ std::unique_ptr<llvm::Module> compileToLLVMIR(ModuleOp module,
 
 LogicalResult prepare(ModuleOp module, Stage stage, Backend backend,
                       StringRef entry, Granularity granularity,
-                      bool withContext) {
+                      bool withContext, bool metered) {
   if (stage == Stage::Import)
     return success();
   if (failed(selectEntry(module, entry)))
@@ -166,8 +166,9 @@ LogicalResult prepare(ModuleOp module, Stage stage, Backend backend,
   if (stage == Stage::CPS)
     return success();
   pm.clear();
-  pm.addPass(backend == Backend::Hybrid ? srf4::createLowerNativeCPSPass()
-                                        : srf4::createCPSToFunctionsPass());
+  pm.addPass(backend == Backend::Hybrid
+                 ? srf4::createLowerNativeCPSPass(metered)
+                 : srf4::createCPSToFunctionsPass());
   return pm.run(module);
 }
 
@@ -219,7 +220,7 @@ LogicalResult runNative(std::unique_ptr<llvm::Module> &module,
                         std::unique_ptr<LLVMContext> &context, StringRef entry,
                         uint32_t argument, bool withContext,
                         bool observeContext, StringRef nativeDescriptor,
-                        bool statistics, bool step,
+                        bool statistics, bool step, ArrayRef<uint64_t> budgets,
 
                         raw_ostream &out) {
   // Keep Module destruction before LLVMContext on pre-JIT failures.
@@ -253,6 +254,7 @@ LogicalResult runNative(std::unique_ptr<llvm::Module> &module,
   srf4_runtime::InstanceState identity;
   srf4_runtime::Context valueContext{&identity, 0};
   uint32_t result = 0;
+  bool finished = true;
   uint64_t observations = 0;
   json::Object output;
   if (program) {
@@ -276,25 +278,50 @@ LogicalResult runNative(std::unique_ptr<llvm::Module> &module,
       return state;
     };
     auto arguments = std::span<const uint32_t>(&argument, 1);
-
-    bool options = step;
-    if (!execution.start(arguments, options, error))
-      return fail();
-    if (step) {
-      json::Array stops;
-      while (execution.state().status == srf4_runtime::Status::Suspended) {
+    if (!budgets.empty()) {
+      json::Array ticks;
+      for (uint64_t budget : budgets) {
+        srf4_runtime::RunOptions options{.fuel = budget};
+        bool ok = ticks.empty() ? execution.start(arguments, options, error)
+                                : execution.resume(options, error);
+        if (!ok)
+          return fail();
         auto state = snapshot();
         if (failed(state))
           return fail();
-        stops.push_back(std::move(*state));
-        if (!execution.resume(options, error))
-          return fail();
+        const auto &saved = execution.state();
+        finished = saved.status == srf4_runtime::Status::Finished;
+        (*state)["status"] = finished ? "finished" : "suspended";
+        (*state)["budget"] = budget;
+        (*state)["fuel"] = saved.fuel;
+        if (finished)
+          (*state)["result"] = saved.result;
+        ticks.push_back(std::move(*state));
+        if (finished)
+          break;
       }
-      output["stops"] = std::move(stops);
+      output["status"] = finished ? "finished" : "suspended";
+      output["ticks"] = std::move(ticks);
+    } else {
+      srf4_runtime::RunOptions options{.stopAtDispatch = step};
+      if (!execution.start(arguments, options, error))
+        return fail();
+      if (step) {
+        json::Array stops;
+        while (execution.state().status == srf4_runtime::Status::Suspended) {
+          auto state = snapshot();
+          if (failed(state))
+            return fail();
+          stops.push_back(std::move(*state));
+          if (!execution.resume(options, error))
+            return fail();
+        }
+        output["stops"] = std::move(stops);
+      }
     }
-
     const auto &saved = execution.state();
-    result = saved.result;
+    if (finished)
+      result = saved.result;
     observations = saved.context.observations;
     if (statistics) {
       output["overflow_words"] = program->overflowWords;
@@ -309,11 +336,12 @@ LogicalResult runNative(std::unique_ptr<llvm::Module> &module,
     }
     observations = valueContext.observations;
   }
-  if (!observeContext && !statistics && !step) {
+  if (!observeContext && !statistics && !step && budgets.empty()) {
     out << result << '\n';
     return success();
   }
-  output["result"] = result;
+  if (finished)
+    output["result"] = result;
   if (observeContext)
     output["context_count"] = observations;
   out << formatv("{0}", json::Value(std::move(output))) << '\n';
@@ -365,6 +393,9 @@ int main(int argc, char **argv) {
   cl::opt<bool> step("step-instructions",
                      cl::desc("Return and resume at each instruction"),
                      cl::init(false), cl::cat(category));
+  cl::opt<std::string> budgetsText(
+      "budgets", cl::desc("Comma-separated u64 budgets for one call"),
+      cl::cat(category));
 
   cl::opt<std::string> outputFilename("o", cl::desc("Output file"),
                                       cl::init("-"), cl::cat(category));
@@ -376,8 +407,27 @@ int main(int argc, char **argv) {
     return 1;
   if (!inputFilename.getNumOccurrences())
     inputFilename = SRF4_DEFAULT_WASM;
-  if (step) {
-    StringRef option = "--step-instructions";
+  bool hasBudgets = budgetsText.getNumOccurrences() != 0;
+  bool metered = hasBudgets;
+  if (hasBudgets && step) {
+    errs() << "srf4-driver: --budgets conflicts with --step-instructions\n";
+    return 1;
+  }
+  std::vector<uint64_t> budgets;
+  if (hasBudgets) {
+    SmallVector<StringRef> values;
+    StringRef(budgetsText).split(values, ',');
+    for (StringRef value : values) {
+      uint64_t budget;
+      if (value.getAsInteger(10, budget)) {
+        errs() << "srf4-driver: invalid u64 budget '" << value << "'\n";
+        return 1;
+      }
+      budgets.push_back(budget);
+    }
+  }
+  if (step || metered) {
+    StringRef option = hasBudgets ? "--budgets" : "--step-instructions";
     if (backend.getNumOccurrences() && backend != Backend::Hybrid) {
       errs() << "srf4-driver: " << option
              << " conflicts with the selected backend\n";
@@ -427,7 +477,8 @@ int main(int argc, char **argv) {
     return 1;
   bool withContext =
       withContextOption || observeContext || backend == Backend::Hybrid;
-  if (failed(prepare(*module, stage, backend, entry, granularity, withContext)))
+  if (failed(prepare(*module, stage, backend, entry, granularity, withContext,
+                     metered)))
     return 1;
   auto output = openOutputFile(outputFilename, &error);
   if (!output) {
@@ -451,7 +502,7 @@ int main(int argc, char **argv) {
     else if (failed(runNative(llvmModule, llvmContext, entry,
                               static_cast<uint32_t>(signedArgument),
                               withContext, observeContext, nativeDescriptor,
-                              statistics, step, output->os())))
+                              statistics, step, budgets, output->os())))
       return 1;
   } else {
     module->print(output->os());

@@ -1,4 +1,4 @@
-# Slow roll Fibonacci 4: Save and resume native continuations
+# Slow roll Fibonacci 4: Meter continuations with exact instruction fuel
 
 This experimental slice uses the existing Fibonacci Wasm fixture and the
 LLVM pin from `vibesperimentation`. Guest memory/global accesses, general Wasm
@@ -39,6 +39,10 @@ is a mandatory tail call. Start has a pointer-only host ABI.
 `--step-instructions` saves before each instruction and resumes its live
 payload. Code, descriptor, context identity, and overflow outlive every pause.
 Resume rejects invalid state or a point belonging to another program.
+
+`--budgets=0,0,29,1 --arg=1` gives successive replacement budgets to one
+invocation. Zero fuel preserves the pending instruction; the final unit can
+finish immediately. Original input is retained across resumes.
 
 The driver owns entry selection, unreachable-block cleanup, upstream pass
 pipelines, LLVM export, and JIT setup. The first piece adds one library pass,
