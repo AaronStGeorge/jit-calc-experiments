@@ -1,4 +1,4 @@
-# Slow roll Fibonacci 4: Execute native inline and overflow continuations
+# Slow roll Fibonacci 4: Save and resume native continuations
 
 This experimental slice uses the existing Fibonacci Wasm fixture and the
 LLVM pin from `vibesperimentation`. Guest memory/global accesses, general Wasm
@@ -35,6 +35,10 @@ inputs; marker-free helper cycles are rejected.
 `--run=hybrid` executes native continuations. Two scalar words are inline;
 remaining words use one invocation-owned overflow buffer. Every cycle transfer
 is a mandatory tail call. Start has a pointer-only host ABI.
+
+`--step-instructions` saves before each instruction and resumes its live
+payload. Code, descriptor, context identity, and overflow outlive every pause.
+Resume rejects invalid state or a point belonging to another program.
 
 The driver owns entry selection, unreachable-block cleanup, upstream pass
 pipelines, LLVM export, and JIT setup. The first piece adds one library pass,

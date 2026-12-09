@@ -1,5 +1,6 @@
 // Inspect and execute the Fibonacci CPS pipeline stages.
 
+#include "Execution.h"
 #include "jit-calc-mlir/Conversion/Passes.h"
 #include "jit-calc-mlir/Dialect/TowerRuntime/IR/TowerRuntimeDialect.h"
 #include "jit-calc-mlir/Dialect/TowerRuntime/Transforms/Passes.h"
@@ -218,8 +219,10 @@ LogicalResult runNative(std::unique_ptr<llvm::Module> &module,
                         std::unique_ptr<LLVMContext> &context, StringRef entry,
                         uint32_t argument, bool withContext,
                         bool observeContext, StringRef nativeDescriptor,
-                        bool statistics, raw_ostream &out) {
-  // Retain Module-before-LLVMContext destruction on early validation failures.
+                        bool statistics, bool step,
+
+                        raw_ostream &out) {
+  // Keep Module destruction before LLVMContext on pre-JIT failures.
   std::string adapterName;
   if (nativeDescriptor.empty()) {
     auto adapter = addHostAdapter(*module, entry, withContext);
@@ -239,48 +242,83 @@ LogicalResult runNative(std::unique_ptr<llvm::Module> &module,
                        .create());
   check(jit->addIRModule(
       orc::ThreadSafeModule(std::move(module), std::move(context))));
+  const srf4_runtime::ProgramDescriptor *program = nullptr;
+  orc::ExecutorAddr invoke;
+  if (!nativeDescriptor.empty())
+    program = check(jit->lookup(nativeDescriptor))
+                  .toPtr<const srf4_runtime::ProgramDescriptor *>();
+  else
+    invoke = check(jit->lookup(adapterName));
+
   srf4_runtime::InstanceState identity;
   srf4_runtime::Context valueContext{&identity, 0};
-  using Adapter = uint32_t (*)(uint32_t, srf4_runtime::Context *);
-  uint32_t result;
+  uint32_t result = 0;
+  uint64_t observations = 0;
   json::Object output;
-  if (!nativeDescriptor.empty()) {
-    auto *program = check(jit->lookup(nativeDescriptor))
-                        .toPtr<const srf4_runtime::ProgramDescriptor *>();
-    // One invocation owns one allocation, reused by all native transfers.
-    std::vector<uint32_t> overflow(program->overflowWords);
-    srf4_runtime::Invocation invocation{
-        valueContext, overflow.empty() ? nullptr : overflow.data()};
-    program->start(&invocation, &argument);
-    if (!invocation.completed) {
-      errs() << "srf4-driver: native invocation did not complete\n";
+  if (program) {
+    srf4_runtime::Execution execution(*program, valueContext);
+    std::string error;
+    auto fail = [&]() {
+      errs() << "srf4-driver: " << error << '\n';
       return failure();
+    };
+    std::vector<uint32_t> words;
+    auto snapshot = [&]() -> FailureOr<json::Object> {
+      const auto &saved = execution.state();
+      json::Object state{{"context_count", saved.context.observations}};
+      if (saved.status == srf4_runtime::Status::Suspended) {
+        if (!execution.activeWords(words, error))
+          return failure();
+        state["point"] = saved.point;
+        state["instruction_id"] = program->points[saved.point].instructionId;
+        state["payload"] = json::Array(words);
+      }
+      return state;
+    };
+    auto arguments = std::span<const uint32_t>(&argument, 1);
+
+    bool options = step;
+    if (!execution.start(arguments, options, error))
+      return fail();
+    if (step) {
+      json::Array stops;
+      while (execution.state().status == srf4_runtime::Status::Suspended) {
+        auto state = snapshot();
+        if (failed(state))
+          return fail();
+        stops.push_back(std::move(*state));
+        if (!execution.resume(options, error))
+          return fail();
+      }
+      output["stops"] = std::move(stops);
     }
-    result = invocation.result;
-    valueContext = invocation.context;
+
+    const auto &saved = execution.state();
+    result = saved.result;
+    observations = saved.context.observations;
     if (statistics) {
       output["overflow_words"] = program->overflowWords;
-      output["overflow_allocations"] = overflow.empty() ? 0 : 1;
+      output["overflow_allocations"] = execution.overflowAllocations();
     }
   } else {
-    result = check(jit->lookup(adapterName))
-                 .toPtr<Adapter>()(argument, &valueContext);
+    using Adapter = uint32_t (*)(uint32_t, srf4_runtime::Context *);
+    result = invoke.toPtr<Adapter>()(argument, &valueContext);
+    if (valueContext.instance != &identity) {
+      errs() << "srf4-driver: returned context changed instance identity\n";
+      return failure();
+    }
+    observations = valueContext.observations;
   }
-  if (valueContext.instance != &identity) {
-    errs() << "srf4-driver: returned context changed instance identity\n";
-    return failure();
-  }
-  if (!observeContext && !statistics) {
+  if (!observeContext && !statistics && !step) {
     out << result << '\n';
     return success();
   }
   output["result"] = result;
   if (observeContext)
-    output["context_count"] = valueContext.observations;
+    output["context_count"] = observations;
   out << formatv("{0}", json::Value(std::move(output))) << '\n';
   return success();
 }
-
 } // namespace
 
 int main(int argc, char **argv) {
@@ -324,6 +362,9 @@ int main(int argc, char **argv) {
   cl::opt<bool> statistics("runtime-stats",
                            cl::desc("Report overflow allocation"),
                            cl::init(false), cl::cat(category));
+  cl::opt<bool> step("step-instructions",
+                     cl::desc("Return and resume at each instruction"),
+                     cl::init(false), cl::cat(category));
 
   cl::opt<std::string> outputFilename("o", cl::desc("Output file"),
                                       cl::init("-"), cl::cat(category));
@@ -335,6 +376,22 @@ int main(int argc, char **argv) {
     return 1;
   if (!inputFilename.getNumOccurrences())
     inputFilename = SRF4_DEFAULT_WASM;
+  if (step) {
+    StringRef option = "--step-instructions";
+    if (backend.getNumOccurrences() && backend != Backend::Hybrid) {
+      errs() << "srf4-driver: " << option
+             << " conflicts with the selected backend\n";
+      return 1;
+    }
+    if (granularity.getNumOccurrences() &&
+        granularity != Granularity::Instruction) {
+      errs() << "srf4-driver: " << option
+             << " conflicts with the selected granularity\n";
+      return 1;
+    }
+    backend = Backend::Hybrid;
+    granularity = Granularity::Instruction;
+  }
   if (statistics && backend != Backend::Hybrid) {
     errs() << "srf4-driver: --runtime-stats requires --run=hybrid\n";
     return 1;
@@ -394,7 +451,7 @@ int main(int argc, char **argv) {
     else if (failed(runNative(llvmModule, llvmContext, entry,
                               static_cast<uint32_t>(signedArgument),
                               withContext, observeContext, nativeDescriptor,
-                              statistics, output->os())))
+                              statistics, step, output->os())))
       return 1;
   } else {
     module->print(output->os());

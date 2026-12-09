@@ -19,25 +19,40 @@ struct Context {
   uint64_t observations = 0;
 };
 
-// One host-owned invocation record. Native transfers keep context and two
-// payload words in arguments; only completion publishes context and result.
-// The overflow allocation is fixed before entry and reused by every transfer.
+struct ProgramDescriptor;
+enum class Status : uint32_t {
+  Ready = 0,
+  Finished = 1,
+  Suspended = 2,
+  Running = 3
+};
+
+// Native transfers keep context and two payload words in arguments. Suspension
+// saves their bundle here; completion publishes the result. Overflow and all
+// borrowed identity/program storage must outlive a suspended invocation.
 struct Invocation {
   Context context;
   uint32_t *overflow = nullptr;
   uint32_t result = 0;
-  uint32_t completed = 0;
+  Status status = Status::Ready;
+  uint32_t point = 0;
+  uint32_t inline0 = 0;
+  uint32_t inline1 = 0;
+  uint32_t stopAtDispatch = 0;
+  const ProgramDescriptor *program = nullptr;
 };
 
 // Opaque code addresses: the internal LLVM aggregate ABI is not a C++ call ABI.
 using NativeCode = void (*)();
 using Start = void (*)(Invocation *, const uint32_t *);
+using Resume = void (*)(Invocation *);
 
 enum PointFlags : uint32_t { Administrative = 1, Instruction = 2 };
 
 // Generated code and the host share these read-only descriptor layouts. Source
 // IDs are meaningful only when the Instruction flag is present. The host
-// calls Start; block addresses are used only by generated tail-call code.
+// calls Start and Resume; block addresses are used only by generated tail-call
+// code.
 struct PointDescriptor {
   NativeCode block;
   uint32_t scalarWords;
@@ -47,6 +62,7 @@ struct PointDescriptor {
 
 struct ProgramDescriptor {
   Start start;
+  Resume resume;
   const PointDescriptor *points;
   uint32_t pointCount;
   uint32_t overflowWords;
@@ -64,8 +80,13 @@ static_assert(std::is_standard_layout_v<Invocation>);
 static_assert(offsetof(Invocation, context) == 0);
 static_assert(offsetof(Invocation, overflow) == 16);
 static_assert(offsetof(Invocation, result) == 24);
-static_assert(offsetof(Invocation, completed) == 28);
-static_assert(sizeof(Invocation) == 32);
+static_assert(offsetof(Invocation, status) == 28);
+static_assert(offsetof(Invocation, point) == 32);
+static_assert(offsetof(Invocation, inline0) == 36);
+static_assert(offsetof(Invocation, inline1) == 40);
+static_assert(offsetof(Invocation, stopAtDispatch) == 44);
+static_assert(offsetof(Invocation, program) == 48);
+static_assert(sizeof(Invocation) == 56);
 static_assert(std::is_standard_layout_v<PointDescriptor>);
 static_assert(offsetof(PointDescriptor, block) == 0);
 static_assert(offsetof(PointDescriptor, scalarWords) == 8);
@@ -74,12 +95,13 @@ static_assert(offsetof(PointDescriptor, instructionId) == 16);
 static_assert(sizeof(PointDescriptor) == 24);
 static_assert(std::is_standard_layout_v<ProgramDescriptor>);
 static_assert(offsetof(ProgramDescriptor, start) == 0);
-static_assert(offsetof(ProgramDescriptor, points) == 8);
-static_assert(offsetof(ProgramDescriptor, pointCount) == 16);
-static_assert(offsetof(ProgramDescriptor, overflowWords) == 20);
-static_assert(offsetof(ProgramDescriptor, guestArguments) == 24);
-static_assert(offsetof(ProgramDescriptor, entryPoint) == 28);
-static_assert(sizeof(ProgramDescriptor) == 32);
+static_assert(offsetof(ProgramDescriptor, resume) == 8);
+static_assert(offsetof(ProgramDescriptor, points) == 16);
+static_assert(offsetof(ProgramDescriptor, pointCount) == 24);
+static_assert(offsetof(ProgramDescriptor, overflowWords) == 28);
+static_assert(offsetof(ProgramDescriptor, guestArguments) == 32);
+static_assert(offsetof(ProgramDescriptor, entryPoint) == 36);
+static_assert(sizeof(ProgramDescriptor) == 40);
 
 } // namespace srf4_runtime
 

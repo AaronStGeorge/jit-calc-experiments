@@ -72,11 +72,19 @@ public:
     dispatcher = makeFunction("__dispatch", stepType, true);
     start =
         makeFunction("__start", builder.getFunctionType({ptr, ptr}, {}), false);
+    resume =
+        makeFunction("__resume", builder.getFunctionType({ptr}, {}), false);
+    descriptor = makeGlobal(
+        "__native_descriptor",
+        LLVM::LLVMStructType::getLiteral(program.getContext(),
+                                         {ptr, ptr, ptr, i32, i32, i32, i32}),
+        true);
     makePointTable();
     for (auto block : program.getBody().front().getOps<towerRuntime::BlockOp>())
       lowerBody(block);
     makeDispatcher();
     makeStart();
+    makeResume();
     makeDescriptor();
     symbols.erase(program);
   }
@@ -108,6 +116,39 @@ private:
   }
   void storeField(Value base, uint64_t offset, Value value) {
     LLVM::StoreOp::create(builder, loc, value, fieldAddress(base, offset));
+  }
+  Value loadField(Value base, uint64_t offset, Type type) {
+    return LLVM::LoadOp::create(builder, loc, type, fieldAddress(base, offset));
+  }
+  void setStatus(Value invocation, srf4_runtime::Status status) {
+    storeField(invocation, offsetof(srf4_runtime::Invocation, status),
+               constant(static_cast<uint32_t>(status), i32));
+  }
+  void guard(Value condition) {
+    Region *region = builder.getInsertionBlock()->getParent();
+    auto *next = new Block(), *trap = new Block();
+    region->push_back(next);
+    region->push_back(trap);
+    cf::CondBranchOp::create(builder, loc, condition, next, ValueRange{}, trap,
+                             ValueRange{});
+    builder.setInsertionPointToEnd(trap);
+    LLVM::Trap::create(builder, loc);
+    LLVM::UnreachableOp::create(builder, loc);
+    builder.setInsertionPointToEnd(next);
+  }
+  Value lookupRunnablePoint(Value point) {
+    guard(arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::ult, point,
+                                constant(points.size(), i32)));
+    Value tablePointer = LLVM::AddressOfOp::create(builder, loc, table);
+    Value index = arith::ExtUIOp::create(builder, loc, i64, point);
+    Value entry = elementAddress(tablePointer, pointStruct, index);
+    Value flags =
+        loadField(entry, offsetof(srf4_runtime::PointDescriptor, flags), i32);
+    Value administrative = arith::AndIOp::create(
+        builder, loc, flags, constant(srf4_runtime::Administrative, i32));
+    guard(arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::eq,
+                                administrative, constant(0, i32)));
+    return entry;
   }
   func::FuncOp makeFunction(const Twine &suffix, FunctionType type, bool step) {
     auto function =
@@ -240,8 +281,7 @@ private:
                castValue(values.back(), contextStruct));
     storeField(invocation, offsetof(srf4_runtime::Invocation, result),
                values.front());
-    storeField(invocation, offsetof(srf4_runtime::Invocation, completed),
-               constant(1, i32));
+    setStatus(invocation, srf4_runtime::Status::Finished);
     func::ReturnOp::create(builder, loc);
   }
   void lowerBody(towerRuntime::BlockOp body) {
@@ -281,53 +321,65 @@ private:
   }
   void makeDispatcher() {
     Block *entry = dispatcher.addEntryBlock();
-    auto *lookupBlock = new Block(), *callBlock = new Block(),
-         *trapBlock = new Block();
-    for (Block *block : {lookupBlock, callBlock, trapBlock})
-      dispatcher.getBody().push_back(block);
     builder.setInsertionPointToEnd(entry);
     auto args = entry->getArguments();
-    Value valid = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::ult,
-                                        args[1], constant(points.size(), i32));
-    cf::CondBranchOp::create(builder, loc, valid, lookupBlock, ValueRange{},
-                             trapBlock, ValueRange{});
-    builder.setInsertionPointToEnd(lookupBlock);
-    Value tablePointer = LLVM::AddressOfOp::create(builder, loc, table);
-    Value index = arith::ExtUIOp::create(builder, loc, i64, args[1]);
-    Value descriptor = elementAddress(tablePointer, pointStruct, index);
-    Value flags = LLVM::LoadOp::create(
-        builder, loc, i32,
-        fieldAddress(descriptor,
-                     offsetof(srf4_runtime::PointDescriptor, flags)));
-    Value administrative = arith::AndIOp::create(
-        builder, loc, flags, constant(srf4_runtime::Administrative, i32));
-    Value runnable =
-        arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::eq,
-                              administrative, constant(0, i32));
-    cf::CondBranchOp::create(builder, loc, runnable, callBlock, ValueRange{},
-                             trapBlock, ValueRange{});
+    Value target = lookupRunnablePoint(args[1]);
+    auto *saveBlock = new Block(), *callBlock = new Block();
+    dispatcher.getBody().push_back(saveBlock);
+    dispatcher.getBody().push_back(callBlock);
+    Value stop = loadField(
+        args[0], offsetof(srf4_runtime::Invocation, stopAtDispatch), i32);
+    Value shouldStop = arith::CmpIOp::create(
+        builder, loc, arith::CmpIPredicate::ne, stop, constant(0, i32));
+    cf::CondBranchOp::create(builder, loc, shouldStop, saveBlock, ValueRange{},
+                             callBlock, ValueRange{});
+    builder.setInsertionPointToEnd(saveBlock);
+    // The outgoing overflow is already packed. Save the pending arguments
+    // before entering their block, then publish Suspended only after the
+    // complete header is visible to the returning host call.
+    // Before: tower_runtime.yield @next(%x, %y, %ctx
+    //             : i32, i32, !tower_runtime.ctx)
+    // After, on the stop path (field addresses and context pair computed):
+    //   llvm.store %nextID, %pointSlot : i32, !llvm.ptr
+    //   llvm.store %x, %inline0Slot : i32, !llvm.ptr
+    //   llvm.store %y, %inline1Slot : i32, !llvm.ptr
+    //   llvm.store %pair, %contextSlot : !llvm.struct<(ptr, i64)>, !llvm.ptr
+    //   %suspended = llvm.mlir.constant(2 : i32) : i32
+    //   llvm.store %suspended, %statusSlot : i32, !llvm.ptr
+    //   return
+    // Resume calls @next directly once; dispatching it first would re-stop.
+    storeField(args[0], offsetof(srf4_runtime::Invocation, point), args[1]);
+    storeField(args[0], offsetof(srf4_runtime::Invocation, inline0), args[3]);
+    storeField(args[0], offsetof(srf4_runtime::Invocation, inline1), args[4]);
+    storeField(args[0], offsetof(srf4_runtime::Invocation, context),
+               castValue(args[5], contextStruct));
+    setStatus(args[0], srf4_runtime::Status::Suspended);
+    func::ReturnOp::create(builder, loc);
     builder.setInsertionPointToEnd(callBlock);
-    Value callee = LLVM::LoadOp::create(builder, loc, ptr, descriptor);
+    Value callee = LLVM::LoadOp::create(builder, loc, ptr, target);
     auto call = func::CallIndirectOp::create(builder, loc,
                                              castValue(callee, stepType), args);
     call->setAttr("srf4.musttail", builder.getUnitAttr());
     func::ReturnOp::create(builder, loc);
-    builder.setInsertionPointToEnd(trapBlock);
-    LLVM::Trap::create(builder, loc);
-    LLVM::UnreachableOp::create(builder, loc);
   }
   void makeStart() {
     auto &entry = lookup(program.getEntry());
     Block *block = start.addEntryBlock();
     builder.setInsertionPointToEnd(block);
     Value invocation = block->getArgument(0), arguments = block->getArgument(1);
+    Value status =
+        loadField(invocation, offsetof(srf4_runtime::Invocation, status), i32);
+    guard(arith::CmpIOp::create(
+        builder, loc, arith::CmpIPredicate::eq, status,
+        constant(static_cast<uint32_t>(srf4_runtime::Status::Ready), i32)));
+    storeField(invocation, offsetof(srf4_runtime::Invocation, program),
+               LLVM::AddressOfOp::create(builder, loc, descriptor));
+    setStatus(invocation, srf4_runtime::Status::Running);
     Value pair = LLVM::LoadOp::create(builder, loc, contextStruct, invocation);
     Value ctx = castValue(pair, context);
     Value overflow = LLVM::LoadOp::create(
         builder, loc, ptr,
         fieldAddress(invocation, offsetof(srf4_runtime::Invocation, overflow)));
-    storeField(invocation, offsetof(srf4_runtime::Invocation, completed),
-               constant(0, i32));
     // Verified entry scalars are i32 guest arguments; context takes no
     // words. Read all arguments before overflow stores, even if they alias.
     guestArguments = entry.words;
@@ -346,21 +398,55 @@ private:
                          incoming);
     func::ReturnOp::create(builder, loc);
   }
+  void makeResume() {
+    Block *entry = resume.addEntryBlock();
+    builder.setInsertionPointToEnd(entry);
+    Value invocation = entry->getArgument(0);
+    Value status =
+        loadField(invocation, offsetof(srf4_runtime::Invocation, status), i32);
+    Value suspended = arith::CmpIOp::create(
+        builder, loc, arith::CmpIPredicate::eq, status,
+        constant(static_cast<uint32_t>(srf4_runtime::Status::Suspended), i32));
+    Value owner =
+        loadField(invocation, offsetof(srf4_runtime::Invocation, program), ptr);
+    Value matches = LLVM::ICmpOp::create(
+        builder, loc, LLVM::ICmpPredicate::eq, owner,
+        LLVM::AddressOfOp::create(builder, loc, descriptor));
+    guard(arith::AndIOp::create(builder, loc, suspended, matches));
+    Value point =
+        loadField(invocation, offsetof(srf4_runtime::Invocation, point), i32);
+    Value target = lookupRunnablePoint(point);
+    Value overflow = loadField(
+        invocation, offsetof(srf4_runtime::Invocation, overflow), ptr);
+    Value first =
+        loadField(invocation, offsetof(srf4_runtime::Invocation, inline0), i32);
+    Value second =
+        loadField(invocation, offsetof(srf4_runtime::Invocation, inline1), i32);
+    Value pair = LLVM::LoadOp::create(builder, loc, contextStruct, invocation);
+    Value callee = LLVM::LoadOp::create(builder, loc, ptr, target);
+    setStatus(invocation, srf4_runtime::Status::Running);
+    // Resume enters the saved block once, bypassing the stop decision that
+    // saved it. Its next transfer reaches the ordinary dispatcher; leaving
+    // stopAtDispatch set therefore executes exactly one logical block.
+    func::CallIndirectOp::create(builder, loc, castValue(callee, stepType),
+                                 ValueRange{invocation, point, overflow, first,
+                                            second, castValue(pair, context)});
+    func::ReturnOp::create(builder, loc);
+  }
   void makeDescriptor() {
-    auto type = LLVM::LLVMStructType::getLiteral(
-        program.getContext(), {ptr, ptr, i32, i32, i32, i32});
-    auto descriptor = makeGlobal("__native_descriptor", type, true);
-    Value value = LLVM::PoisonOp::create(builder, loc, type);
+    builder.setInsertionPointToStart(descriptor.getInitializerBlock());
+    Value value = LLVM::PoisonOp::create(builder, loc, descriptor.getType());
     value = insert(value, functionPointer(start), 0);
-    value = insert(value, LLVM::AddressOfOp::create(builder, loc, table), 1);
-    value = insert(value, constant(points.size(), i32), 2);
+    value = insert(value, functionPointer(resume), 1);
+    value = insert(value, LLVM::AddressOfOp::create(builder, loc, table), 2);
+    value = insert(value, constant(points.size(), i32), 3);
     value = insert(value,
                    constant(unsignedValue(program->getAttrOfType<IntegerAttr>(
                                 "srf4.overflow_words")),
                             i32),
-                   3);
-    value = insert(value, constant(guestArguments, i32), 4);
-    value = insert(value, constant(lookup(program.getEntry()).id, i32), 5);
+                   4);
+    value = insert(value, constant(guestArguments, i32), 5);
+    value = insert(value, constant(lookup(program.getEntry()).id, i32), 6);
     LLVM::ReturnOp::create(builder, loc, value);
     program->getParentOfType<ModuleOp>()->setAttr(
         "srf4.native_descriptor",
@@ -376,8 +462,8 @@ private:
   FunctionType stepType;
   SmallVector<NativePoint> points;
   llvm::StringMap<size_t> pointIndices;
-  func::FuncOp dispatcher, start;
-  LLVM::GlobalOp table;
+  func::FuncOp dispatcher, start, resume;
+  LLVM::GlobalOp table, descriptor;
   uint32_t guestArguments = 0;
 };
 
