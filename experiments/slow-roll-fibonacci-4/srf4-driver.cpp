@@ -85,11 +85,24 @@ void pruneUnreachableCFG(ModuleOp module) {
     (void)eraseUnreachableBlocks(rewriter, function->getRegions());
 }
 
+// Charge/checkpoint markers have served their grouping purpose. Context
+// increments are already explicit; checkpoints carry no additional charge.
+static void eraseInstructionMarkers(ModuleOp module) {
+  SmallVector<Operation *> markers;
+  module.walk([&](Operation *op) {
+    if (isa<towerRuntime::ChargeOp, towerRuntime::CheckpointOp>(op))
+      markers.push_back(op);
+  });
+  for (Operation *marker : markers)
+    marker->erase();
+}
+
 std::unique_ptr<llvm::Module> compileToLLVMIR(ModuleOp module,
                                               llvm::LLVMContext &llvmContext) {
   // The caller supplies the verified, pruned prepared CFG or its materialized
   // CPS functions. Reachability cleanup belongs to preparation, before mem2reg.
 
+  eraseInstructionMarkers(module);
   mlir::PassManager pm(module.getContext());
   // Convert the supported dialects explicitly. The generic ConvertToLLVM
   // pass queries conversion interfaces on every loaded dialect, including
@@ -127,6 +140,8 @@ LogicalResult prepare(ModuleOp module, Stage stage, Backend backend,
   if (failed(selectEntry(module, entry)))
     return failure();
   mlir::PassManager pm(module.getContext());
+  pm.addNestedPass<wasmssa::FuncOp>(towerRuntime::createInstrumentWasmBudget());
+  pm.addPass(srf4::createIdentifyChargesPass());
   pm.addPass(createRaiseMeteredWasm());
   if (failed(pm.run(module)))
     return failure();
@@ -197,7 +212,7 @@ int main(int argc, char **argv) {
       "emit", cl::desc("Inspect a pipeline stage"),
       cl::values(
           clEnumValN(Stage::Import, "import", "Imported WasmSSA"),
-          clEnumValN(Stage::Raised, "raised", "Raised CFG"),
+          clEnumValN(Stage::Raised, "raised", "Raised CFG with shared markers"),
           clEnumValN(Stage::Promoted, "promoted", "Promoted local slots"),
           clEnumValN(Stage::Prepared, "prepared", "Local promotion checked"),
           clEnumValN(Stage::CPS, "cps", "Logical CPS"),

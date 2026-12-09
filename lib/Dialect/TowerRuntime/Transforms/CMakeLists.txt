@@ -3,6 +3,7 @@ add_mlir_dialect_library(TowerRuntimeTransforms
         VerifyPromotedLocals.cpp
         CPSToFunctions.cpp
         OutlineCPS.cpp
+        IdentifyCharges.cpp
         CreateShimFunction.cpp
         InstrumentWasmBudget.cpp
         ThreadTowerRuntimeContext.cpp
