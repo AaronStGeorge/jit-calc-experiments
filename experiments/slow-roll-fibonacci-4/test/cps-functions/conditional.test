@@ -1,0 +1,7 @@
+# Check the pass comment against complete, independently parsed expected IR.
+# RUN: jit-calc-opt %S/conditional.mlir --srf4-cps-to-functions > %t.actual
+# RUN: jit-calc-opt %S/conditional.expected.mlir > %t.expected
+# RUN: diff -u %t.expected %t.actual
+
+# No call may execute until the conditional branch chooses its exit. The full
+# comparison also checks the unchanged eventual result and public entry wrapper.

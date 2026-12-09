@@ -13,6 +13,8 @@ add_mlir_dialect_library(MLIRTowerRuntimeDialect
         LINK_LIBS PUBLIC
         MLIRIR
         MLIRInferTypeOpInterface
+        MLIRSideEffectInterfaces
+        MLIRControlFlowDialect
         MLIRFuncDialect
         MLIRLLVMDialect
         )

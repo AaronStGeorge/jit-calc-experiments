@@ -1,0 +1,13 @@
+# Distinct positions must survive even when they refer to the same SSA value.
+# RUN: jit-calc-opt %S/payload.mlir --srf4-cps-to-functions | FileCheck %s
+
+# CHECK-LABEL: func.func private @payload__entry_impl(
+# CHECK-SAME: %[[X:.*]]: i32, %[[Y:.*]]: i32, %[[UNUSED:.*]]: i32) -> i32
+# CHECK: %[[COND:.*]] = arith.cmpi ne, %[[X]], %[[Y]] : i32
+# CHECK-NEXT: %[[RESULT:.*]] = call @payload__next_impl(%[[COND]], %[[Y]], %[[X]], %[[Y]]) : (i1, i32, i32, i32) -> i32
+# CHECK-NEXT: return %[[RESULT]] : i32
+# CHECK-LABEL: func.func private @payload__next_impl({{.*}}: i1, {{.*}}: i32, {{.*}}: i32, {{.*}}: i32) -> i32
+# CHECK-LABEL: func.func @payload(
+# CHECK-SAME: %[[X:.*]]: i32, %[[Y:.*]]: i32, %[[UNUSED:.*]]: i32) -> i32
+# CHECK-NEXT: %[[RESULT:.*]] = call @payload__entry_impl(%[[X]], %[[Y]], %[[UNUSED]]) : (i32, i32, i32) -> i32
+# CHECK-NEXT: return %[[RESULT]] : i32
