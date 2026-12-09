@@ -9,7 +9,7 @@ namespace srf4_runtime {
 Execution::Execution(const ProgramDescriptor &program, Context context)
     : program(program), instance(context.instance), invocation{context} {}
 
-bool Execution::start(std::span<const uint32_t> arguments, bool stopAtDispatch,
+bool Execution::start(std::span<const uint32_t> arguments, RunOptions options,
                       std::string &error) {
   error.clear();
   if (invocation.status != Status::Ready) {
@@ -25,6 +25,8 @@ bool Execution::start(std::span<const uint32_t> arguments, bool stopAtDispatch,
     error = "native entry argument count does not match the program";
     return false;
   }
+  if (!validateOptions(options, error))
+    return false;
   if (program.overflowWords) {
     overflow.reset(new (std::nothrow) uint32_t[program.overflowWords]{});
     if (!overflow) {
@@ -34,20 +36,36 @@ bool Execution::start(std::span<const uint32_t> arguments, bool stopAtDispatch,
     ++allocationCount;
   }
   invocation.overflow = overflow.get();
-  invocation.stopAtDispatch = stopAtDispatch;
+  invocation.stopAtDispatch = options.stopAtDispatch;
+  invocation.fuel = options.fuel.value_or(0);
   program.start(&invocation, arguments.data());
   return validateState(/*requireSuspended=*/false, error);
 }
 
-bool Execution::resume(bool stopAtDispatch, std::string &error) {
+bool Execution::resume(RunOptions options, std::string &error) {
   error.clear();
-  if (!validateState(/*requireSuspended=*/true, error))
+  if (!validateState(/*requireSuspended=*/true, error) ||
+      !validateOptions(options, error))
     return false;
-  invocation.stopAtDispatch = stopAtDispatch;
-  // The generated pointer-only wrapper reloads the saved bundle and enters the
-  // saved block once. Its internal aggregate ABI is never called from C++.
+  invocation.stopAtDispatch = options.stopAtDispatch;
+  invocation.fuel = options.fuel.value_or(0);
+  // The generated pointer-only wrapper reloads the saved bundle. Metered code
+  // checks fuel before entering it; unmetered code enters the saved block once.
+  // Its internal aggregate ABI is never called from C++.
   program.resume(&invocation);
   return validateState(/*requireSuspended=*/false, error);
+}
+
+bool Execution::validateOptions(RunOptions options, std::string &error) const {
+  if (options.stopAtDispatch && options.fuel.has_value()) {
+    error = "diagnostic stops cannot be combined with fuel";
+    return false;
+  }
+  if (bool(program.flags & Metered) != options.fuel.has_value()) {
+    error = "fuel must be supplied exactly for metered programs";
+    return false;
+  }
+  return true;
 }
 
 bool Execution::validateState(bool requireSuspended, std::string &error) const {

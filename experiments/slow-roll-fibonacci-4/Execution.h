@@ -4,11 +4,19 @@
 
 #include "jit-calc-mlir/Runtime/Continuation.h"
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
 
 namespace srf4_runtime {
+
+// Fuel must be present exactly for metered programs, including a zero budget.
+// Each call replaces the remaining budget. Diagnostic stops cannot use fuel.
+struct RunOptions {
+  bool stopAtDispatch = false;
+  std::optional<uint64_t> fuel;
+};
 
 // The descriptor, generated code, and instance identity are borrowed and must
 // outlive this object. Guest arguments are borrowed only during start.
@@ -21,9 +29,9 @@ public:
   Execution(Execution &&) = delete;
   Execution &operator=(Execution &&) = delete;
 
-  bool start(std::span<const uint32_t> arguments, bool stopAtDispatch,
+  bool start(std::span<const uint32_t> arguments, RunOptions options,
              std::string &error);
-  bool resume(bool stopAtDispatch, std::string &error);
+  bool resume(RunOptions options, std::string &error);
   const Invocation &state() const { return invocation; }
 
   // Copy only the saved point's active scalar words. Reusing the output vector
@@ -33,6 +41,7 @@ public:
   uint32_t overflowAllocations() const { return allocationCount; }
 
 private:
+  bool validateOptions(RunOptions options, std::string &error) const;
   bool validateState(bool requireSuspended, std::string &error) const;
 
   const ProgramDescriptor &program;

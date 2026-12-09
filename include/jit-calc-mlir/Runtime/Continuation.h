@@ -40,6 +40,7 @@ struct Invocation {
   uint32_t inline1 = 0;
   uint32_t stopAtDispatch = 0;
   const ProgramDescriptor *program = nullptr;
+  uint64_t fuel = 0;
 };
 
 // Opaque code addresses: the internal LLVM aggregate ABI is not a C++ call ABI.
@@ -48,6 +49,7 @@ using Start = void (*)(Invocation *, const uint32_t *);
 using Resume = void (*)(Invocation *);
 
 enum PointFlags : uint32_t { Administrative = 1, Instruction = 2 };
+enum ProgramFlags : uint32_t { Metered = 1 };
 
 // Generated code and the host share these read-only descriptor layouts. Source
 // IDs are meaningful only when the Instruction flag is present. The host
@@ -68,6 +70,7 @@ struct ProgramDescriptor {
   uint32_t overflowWords;
   uint32_t guestArguments;
   uint32_t entryPoint;
+  uint32_t flags;
 };
 
 static_assert(sizeof(void *) == 8, "SRF4 supports 64-bit hosts");
@@ -86,7 +89,8 @@ static_assert(offsetof(Invocation, inline0) == 36);
 static_assert(offsetof(Invocation, inline1) == 40);
 static_assert(offsetof(Invocation, stopAtDispatch) == 44);
 static_assert(offsetof(Invocation, program) == 48);
-static_assert(sizeof(Invocation) == 56);
+static_assert(offsetof(Invocation, fuel) == 56);
+static_assert(sizeof(Invocation) == 64);
 static_assert(std::is_standard_layout_v<PointDescriptor>);
 static_assert(offsetof(PointDescriptor, block) == 0);
 static_assert(offsetof(PointDescriptor, scalarWords) == 8);
@@ -101,7 +105,8 @@ static_assert(offsetof(ProgramDescriptor, pointCount) == 24);
 static_assert(offsetof(ProgramDescriptor, overflowWords) == 28);
 static_assert(offsetof(ProgramDescriptor, guestArguments) == 32);
 static_assert(offsetof(ProgramDescriptor, entryPoint) == 36);
-static_assert(sizeof(ProgramDescriptor) == 40);
+static_assert(offsetof(ProgramDescriptor, flags) == 40);
+static_assert(sizeof(ProgramDescriptor) == 48);
 
 } // namespace srf4_runtime
 
