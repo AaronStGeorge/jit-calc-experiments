@@ -19,9 +19,11 @@ namespace towerRuntime {
 namespace mlir::srf4 {
 std::unique_ptr<Pass> createVerifyPromotedLocalsPass();
 std::unique_ptr<Pass> createCPSToFunctionsPass();
+std::unique_ptr<Pass> createOutlineCPSPass();
 LogicalResult verifyPromotedLocals(ModuleOp module);
 void registerVerifyPromotedLocalsPass();
 void registerCPSToFunctionsPass();
+void registerOutlineCPSPass();
 } // namespace mlir::srf4
 
 #endif // TOWER_RUNTIME_TOWERRUNTIMEPASSES_H
