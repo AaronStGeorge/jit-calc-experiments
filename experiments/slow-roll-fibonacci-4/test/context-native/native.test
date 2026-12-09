@@ -1,0 +1,2 @@
+# Fibonacci's context count follows both the zero exit and loop backedges.
+# RUN: %python %S/check.py %srf4_driver

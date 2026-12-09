@@ -1,4 +1,4 @@
-# Slow roll Fibonacci 4: Reuse SRF3 instruction-budget markers
+# Slow roll Fibonacci 4: Thread value context while retaining markers
 
 This experimental slice uses the existing Fibonacci Wasm fixture and the
 LLVM pin from `vibesperimentation`. Guest memory/global accesses, general Wasm
@@ -23,6 +23,10 @@ ordinary-call functions. Liveness includes values needed by later successors.
 The pipeline reuses SRF3 instruction-budget instrumentation and raising.
 Charges receive stable function-local IDs; checkpoints add no instruction cost.
 Markers survive local promotion and are erased before unmetered LLVM execution.
+
+`--with-context` forwards a value context; `--observe-context` also prints its
+instruction-entry count. Shared threading retains the charge before its count
+update, leaving checkpoints for SRF4. Default SRF3 behavior is unchanged.
 
 The driver owns entry selection, unreachable-block cleanup, upstream pass
 pipelines, LLVM export, and JIT setup. The first piece adds one library pass,

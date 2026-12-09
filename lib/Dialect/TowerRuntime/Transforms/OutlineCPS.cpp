@@ -35,7 +35,7 @@ Value onEdge(Value input, Block *successor, SuccessorOperands operands) {
   return input;
 }
 
-void outlineFunction(func::FuncOp function) {
+LogicalResult outlineFunction(func::FuncOp function) {
   llvm::DenseMap<Block *, Payload> payloads;
   llvm::DenseMap<Value, unsigned> valueOrder;
   unsigned nextValue = 0;
@@ -91,6 +91,24 @@ void outlineFunction(func::FuncOp function) {
       return valueOrder.lookup(left) < valueOrder.lookup(right);
     });
     llvm::append_range(payload.inputs, ordered);
+    bool contextful =
+        !function.getArgumentTypes().empty() &&
+        isa<towerRuntime::ContextType>(function.getArgumentTypes().back());
+    auto isContext = [](Value value) {
+      return isa<towerRuntime::ContextType>(value.getType());
+    };
+    if (llvm::count_if(payload.inputs, isContext) != (contextful ? 1 : 0))
+      return function.emitError("each outlined payload must carry exactly the "
+                                "program's current context");
+    // Threading appends context to the original block arguments, but closure
+    // may append additional scalar live-ins after it. Move only context;
+    // onEdge still uses original SSA argument indices, not payload positions.
+    if (contextful) {
+      auto position = llvm::find_if(payload.inputs, isContext);
+      Value context = *position;
+      payload.inputs.erase(position);
+      payload.inputs.push_back(context);
+    }
   }
 
   OpBuilder builder(function);
@@ -189,6 +207,7 @@ void outlineFunction(func::FuncOp function) {
     }
   }
   function.erase();
+  return success();
 }
 
 struct OutlineCPSPass : PassWrapper<OutlineCPSPass, OperationPass<ModuleOp>> {
@@ -206,7 +225,8 @@ struct OutlineCPSPass : PassWrapper<OutlineCPSPass, OperationPass<ModuleOp>> {
       return signalPassFailure();
     for (auto function :
          llvm::make_early_inc_range(getOperation().getOps<func::FuncOp>()))
-      outlineFunction(function);
+      if (failed(outlineFunction(function)))
+        return signalPassFailure();
     if (failed(verify(getOperation())))
       signalPassFailure();
   }

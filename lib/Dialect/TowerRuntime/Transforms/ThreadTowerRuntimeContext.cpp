@@ -21,7 +21,8 @@ bool isGuestFunction(func::FuncOp func) {
   return func && !func.isExternal() && !func->hasAttr("initializer");
 }
 
-LogicalResult threadContext(func::FuncOp func, SymbolTable &symbols) {
+LogicalResult threadContext(func::FuncOp func, SymbolTable &symbols,
+                            bool preserveBudgetMarkers) {
   auto contextType = ContextType::get(func.getContext());
 
   // Set up every destination before rewriting branches, including backedges.
@@ -61,11 +62,18 @@ LogicalResult threadContext(func::FuncOp func, SymbolTable &symbols) {
             call.erase();
           })
           .Case<ChargeOp>([&](ChargeOp charge) {
+            // A continuation starts at the charge, before its context update.
+            // SRF4 keeps this boundary through local promotion and grouping.
+            if (preserveBudgetMarkers)
+              builder.setInsertionPointAfter(charge);
             current =
                 IncrementCountOp::create(builder, charge.getLoc(), current);
-            charge.erase();
+            if (!preserveBudgetMarkers)
+              charge.erase();
           })
           .Case<CheckpointOp>([&](CheckpointOp checkpoint) {
+            if (preserveBudgetMarkers)
+              return;
             current =
                 CheckSwapOp::create(builder, checkpoint.getLoc(), current);
             checkpoint.erase();
@@ -100,6 +108,9 @@ LogicalResult threadContext(func::FuncOp func, SymbolTable &symbols) {
 class ThreadTowerRuntimeContext
     : public impl::ThreadTowerRuntimeContextBase<ThreadTowerRuntimeContext> {
 public:
+  using Base = impl::ThreadTowerRuntimeContextBase<ThreadTowerRuntimeContext>;
+  using Base::Base;
+
   void runOnOperation() override {
     ModuleOp module = getOperation();
     SmallVector<func::FuncOp> guestFunctions;
@@ -121,7 +132,7 @@ public:
       }
     SymbolTable symbols(module);
     for (func::FuncOp func : guestFunctions)
-      if (failed(threadContext(func, symbols)))
+      if (failed(threadContext(func, symbols, preserveBudgetMarkers)))
         return signalPassFailure();
   }
 };

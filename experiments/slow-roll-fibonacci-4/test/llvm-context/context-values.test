@@ -1,0 +1,12 @@
+# Preserve old/new contexts as separate LLVM values without host memory mutation.
+# RUN: jit-calc-opt %S/context-values.mlir --srf4-lower-to-llvm | FileCheck %s --implicit-check-not=llvm.store --implicit-check-not=llvm.load --implicit-check-not=tower_runtime --implicit-check-not=overflow
+
+# CHECK-LABEL: llvm.func @versions(
+# CHECK-SAME: %[[OLD:.*]]: !llvm.struct<(ptr, i64)>) -> !llvm.struct<(struct<(ptr, i64)>, struct<(ptr, i64)>)>
+# CHECK: %[[COUNT:.*]] = llvm.extractvalue %[[OLD]][1] : !llvm.struct<(ptr, i64)>
+# CHECK: %[[ONE:.*]] = llvm.mlir.constant(1 : i64) : i64
+# CHECK: %[[SUM:.*]] = llvm.add %[[COUNT]], %[[ONE]] : i64
+# CHECK: %[[NEXT:.*]] = llvm.insertvalue %[[SUM]], %[[OLD]][1] : !llvm.struct<(ptr, i64)>
+# CHECK: %[[PAIR0:.*]] = llvm.insertvalue %[[OLD]], %{{.*}}[0]
+# CHECK: %[[PAIR:.*]] = llvm.insertvalue %[[NEXT]], %[[PAIR0]][1]
+# CHECK: llvm.return %[[PAIR]] : !llvm.struct<(struct<(ptr, i64)>, struct<(ptr, i64)>)>
