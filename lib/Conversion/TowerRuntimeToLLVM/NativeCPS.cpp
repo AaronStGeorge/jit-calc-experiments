@@ -26,6 +26,8 @@ struct NativePoint {
   func::FuncOp function;
   uint32_t id, words, flags;
   uint64_t instructionId;
+  func::FuncOp highFunction;
+  ArrayAttr highChain;
 };
 
 // Layout verification has already established every index and role. Logical
@@ -33,7 +35,7 @@ struct NativePoint {
 class NativeProgram {
 public:
   NativeProgram(towerRuntime::ProgramOp program, SymbolTable &symbols,
-                bool metered)
+                srf4::NativeOptions options)
       : program(program), symbols(symbols), builder(program.getContext()),
         loc(program.getLoc()),
         ptr(LLVM::LLVMPointerType::get(program.getContext())),
@@ -41,11 +43,11 @@ public:
         context(towerRuntime::ContextType::get(program.getContext())),
         contextStruct(
             LLVM::LLVMStructType::getLiteral(program.getContext(), {ptr, i64})),
-        pointStruct(LLVM::LLVMStructType::getLiteral(program.getContext(),
-                                                     {ptr, i32, i32, i64})),
+        pointStruct(LLVM::LLVMStructType::getLiteral(
+            program.getContext(), {ptr, i32, i32, i64, ptr, i32})),
         stepType(
             builder.getFunctionType({ptr, i32, ptr, i32, i32, context}, {})),
-        metered(metered) {}
+        options(options) {}
 
   void lower() {
     for (auto point :
@@ -57,19 +59,25 @@ public:
       uint32_t flags = point->hasAttr("srf4.administrative")
                            ? srf4_runtime::Administrative
                            : 0;
-      uint64_t offset = 0;
+      uint64_t instructionId = 0;
       if (auto instruction =
               point->getAttrOfType<IntegerAttr>("srf4.instruction_id")) {
         flags |= srf4_runtime::Instruction;
-        offset = instruction.getValue().getZExtValue();
+        instructionId = instruction.getValue().getZExtValue();
       }
       auto function =
           makeFunction("__step_" + point.getSymName(), stepType, true);
+      auto chain = options.mixed
+                       ? point->getAttrOfType<ArrayAttr>("srf4.high_chain")
+                       : ArrayAttr{};
+      func::FuncOp high;
+      if (chain)
+        high = makeFunction("__high_" + point.getSymName(), stepType, true);
       pointIndices[point.getSymName()] = points.size();
       points.push_back(
           {point, function,
            unsignedValue(point->getAttrOfType<IntegerAttr>("srf4.point_id")),
-           words, flags, offset});
+           words, flags, instructionId, high, chain});
     }
     dispatcher = makeFunction("__dispatch", stepType, true);
     start =
@@ -82,8 +90,22 @@ public:
             program.getContext(), {ptr, ptr, ptr, i32, i32, i32, i32, i32}),
         true);
     makePointTable();
-    for (auto block : program.getBody().front().getOps<towerRuntime::BlockOp>())
-      lowerBody(block);
+    llvm::StringMap<towerRuntime::BlockOp> bodies;
+    for (auto block :
+         program.getBody().front().getOps<towerRuntime::BlockOp>()) {
+      bodies[block.getPoint()] = block;
+      auto &point = lookup(block.getPoint());
+      lowerBodies(point, point.function, {block});
+    }
+    for (auto &point : points) {
+      if (!point.highFunction)
+        continue;
+      SmallVector<towerRuntime::BlockOp> chain;
+      for (Attribute member : point.highChain)
+        chain.push_back(
+            bodies.lookup(cast<FlatSymbolRefAttr>(member).getValue()));
+      lowerBodies(point, point.highFunction, chain);
+    }
     makeDispatcher();
     makeStart();
     makeResume();
@@ -139,7 +161,7 @@ private:
     builder.setInsertionPointToEnd(next);
   }
   void guardNoDiagnosticStop(Value invocation) {
-    if (!metered)
+    if (!options.metered)
       return;
     Value stop = loadField(
         invocation, offsetof(srf4_runtime::Invocation, stopAtDispatch), i32);
@@ -199,12 +221,18 @@ private:
       descriptor = insert(descriptor, constant(point.words, i32), 1);
       descriptor = insert(descriptor, constant(point.flags, i32), 2);
       descriptor = insert(descriptor, constant(point.instructionId, i64), 3);
+      Value high = point.highFunction ? functionPointer(point.highFunction)
+                                      : LLVM::ZeroOp::create(builder, loc, ptr);
+      descriptor = insert(descriptor, high, 4);
+      descriptor = insert(
+          descriptor,
+          constant(point.highChain ? point.highChain.size() : 0, i32), 5);
       array = insert(array, descriptor, point.id);
     }
     LLVM::ReturnOp::create(builder, loc, array);
   }
-  SmallVector<Value> unpack(NativePoint &point) {
-    auto args = point.function.getArguments();
+  SmallVector<Value> unpack(NativePoint &point, func::FuncOp function) {
+    auto args = function.getArguments();
     SmallVector<Value> words;
     // All overflow reads happen here, before any body or exit can overwrite
     // the reusable buffer. Outgoing permutations are therefore parallel copies:
@@ -294,40 +322,81 @@ private:
     setStatus(invocation, srf4_runtime::Status::Finished);
     func::ReturnOp::create(builder, loc);
   }
-  void lowerBody(towerRuntime::BlockOp body) {
-    auto &point = lookup(body.getPoint());
-    auto function = point.function;
+  void lowerBodies(NativePoint &point, func::FuncOp function,
+                   ArrayRef<towerRuntime::BlockOp> bodies) {
     Block *entry = function.addEntryBlock();
     builder.setInsertionPointToEnd(entry);
-    auto values = unpack(point);
-    IRMapping mapping;
-    body.getBody().cloneInto(&function.getBody(), mapping);
-    cf::BranchOp::create(builder, loc, mapping.lookup(&body.getBody().front()),
-                         values);
-    SmallVector<Operation *> exits;
-    for (Block &block : function.getBody())
-      if (isa<towerRuntime::YieldOp, towerRuntime::CondYieldOp,
-              towerRuntime::FinishOp>(block.getTerminator()))
-        exits.push_back(block.getTerminator());
-    for (Operation *exit : exits) {
-      builder.setInsertionPoint(exit);
-      if (auto transfer = dyn_cast<towerRuntime::YieldOp>(exit)) {
-        yield(transfer.getDest(), transfer.getArgs(), function);
-      } else if (auto branch = dyn_cast<towerRuntime::CondYieldOp>(exit)) {
-        auto *trueExit = new Block(), *falseExit = new Block();
-        function.getBody().push_back(trueExit);
-        function.getBody().push_back(falseExit);
-        cf::CondBranchOp::create(builder, loc, branch.getCondition(), trueExit,
-                                 ValueRange{}, falseExit, ValueRange{});
-        builder.setInsertionPointToEnd(trueExit);
-        yield(branch.getTrueDest(), branch.getTrueArgs(), function);
-        builder.setInsertionPointToEnd(falseExit);
-        yield(branch.getFalseDest(), branch.getFalseArgs(), function);
-      } else {
-        finish(cast<towerRuntime::FinishOp>(exit).getValues(), function);
+    auto values = unpack(point, function);
+    struct BodyCopy {
+      Block *entry;
+      SmallVector<Operation *> exits;
+    };
+    SmallVector<BodyCopy> copies;
+    for (auto body : bodies) {
+      IRMapping mapping;
+      body.getBody().cloneInto(&function.getBody(), mapping);
+      BodyCopy copy{mapping.lookup(&body.getBody().front()), {}};
+      for (Block &block : body.getBody()) {
+        Operation *exit = block.getTerminator();
+        if (isa<towerRuntime::YieldOp, towerRuntime::CondYieldOp,
+                towerRuntime::FinishOp>(exit))
+          copy.exits.push_back(mapping.lookup(exit));
       }
-      exit->erase();
+      copies.push_back(std::move(copy));
     }
+    builder.setInsertionPointToEnd(entry);
+    cf::BranchOp::create(builder, loc, copies.front().entry, values);
+    for (auto [index, copy] : llvm::enumerate(copies)) {
+      for (Operation *exit : copy.exits) {
+        builder.setInsertionPoint(exit);
+        if (auto transfer = dyn_cast<towerRuntime::YieldOp>(exit)) {
+          // In a verified chain [@a, @b], only the designated forward edge
+          //   tower_runtime.yield @b(%x, %ctx : i32, !tower_runtime.ctx)
+          // becomes
+          //   cf.br ^b(%x, %ctx : i32, !tower_runtime.ctx)
+          // A final backedge to @a still packs and calls the dispatcher.
+          auto next = index + 1 < bodies.size() ? bodies[index + 1]
+                                                : towerRuntime::BlockOp{};
+          if (next && transfer.getDest() == next.getPoint())
+            cf::BranchOp::create(builder, loc, copies[index + 1].entry,
+                                 transfer.getArgs());
+          else
+            yield(transfer.getDest(), transfer.getArgs(), function);
+        } else if (auto branch = dyn_cast<towerRuntime::CondYieldOp>(exit)) {
+          auto *trueExit = new Block(), *falseExit = new Block();
+          function.getBody().push_back(trueExit);
+          function.getBody().push_back(falseExit);
+          cf::CondBranchOp::create(builder, loc, branch.getCondition(),
+                                   trueExit, ValueRange{}, falseExit,
+                                   ValueRange{});
+          builder.setInsertionPointToEnd(trueExit);
+          yield(branch.getTrueDest(), branch.getTrueArgs(), function);
+          builder.setInsertionPointToEnd(falseExit);
+          yield(branch.getFalseDest(), branch.getFalseArgs(), function);
+        } else {
+          finish(cast<towerRuntime::FinishOp>(exit).getValues(), function);
+        }
+        exit->erase();
+      }
+    }
+  }
+  void callPoint(Value callee, Value fuel, Value cost, ValueRange args,
+                 bool high = false) {
+    if (options.metered) {
+      Value remaining = arith::SubIOp::create(builder, loc, fuel, cost);
+      storeField(args[0], offsetof(srf4_runtime::Invocation, fuel), remaining);
+    }
+    if (high && options.statistics) {
+      Value count = loadField(
+          args[0], offsetof(srf4_runtime::Invocation, highEntries), i64);
+      count = arith::AddIOp::create(builder, loc, count, constant(1, i64));
+      storeField(args[0], offsetof(srf4_runtime::Invocation, highEntries),
+                 count);
+    }
+    auto call = func::CallIndirectOp::create(builder, loc,
+                                             castValue(callee, stepType), args);
+    call->setAttr("srf4.musttail", builder.getUnitAttr());
+    func::ReturnOp::create(builder, loc);
   }
   void makeDispatcher() {
     Block *entry = dispatcher.addEntryBlock();
@@ -338,7 +407,7 @@ private:
     dispatcher.getBody().push_back(saveBlock);
     dispatcher.getBody().push_back(callBlock);
     Value fuel, shouldStop;
-    if (metered) {
+    if (options.metered) {
       fuel = loadField(args[0], offsetof(srf4_runtime::Invocation, fuel), i64);
       shouldStop = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::eq,
                                          fuel, constant(0, i64));
@@ -374,22 +443,36 @@ private:
     setStatus(args[0], srf4_runtime::Status::Suspended);
     func::ReturnOp::create(builder, loc);
     builder.setInsertionPointToEnd(callBlock);
-    if (metered) {
-      // Zero fuel took the save edge without executing the source marker.
-      // The admitted instruction debits one before its trace or guest work:
-      //   %one = llvm.mlir.constant(1 : i64) : i64
-      //   %remaining = arith.subi %fuel, %one : i64
-      //   llvm.store %remaining, %fuelSlot : i64, !llvm.ptr
-      // A return instruction may finish with zero remaining; no extra stop.
-      Value remaining =
-          arith::SubIOp::create(builder, loc, fuel, constant(1, i64));
-      storeField(args[0], offsetof(srf4_runtime::Invocation, fuel), remaining);
+    if (options.mixed) {
+      Value high = loadField(
+          target, offsetof(srf4_runtime::PointDescriptor, highBlock), ptr);
+      Value cost = loadField(
+          target, offsetof(srf4_runtime::PointDescriptor, highCost), i32);
+      cost = arith::ExtUIOp::create(builder, loc, i64, cost);
+      Value present =
+          LLVM::ICmpOp::create(builder, loc, LLVM::ICmpPredicate::ne, high,
+                               LLVM::ZeroOp::create(builder, loc, ptr));
+      Value affordable = arith::CmpIOp::create(
+          builder, loc, arith::CmpIPredicate::uge, fuel, cost);
+      Value useHigh = arith::AndIOp::create(builder, loc, present, affordable);
+      auto *highBlock = new Block(), *lowBlock = new Block();
+      dispatcher.getBody().push_back(highBlock);
+      dispatcher.getBody().push_back(lowBlock);
+      cf::CondBranchOp::create(builder, loc, useHigh, highBlock, ValueRange{},
+                               lowBlock, ValueRange{});
+      builder.setInsertionPointToEnd(highBlock);
+      callPoint(high, fuel, cost, args, /*high=*/true);
+      builder.setInsertionPointToEnd(lowBlock);
     }
+    // Zero fuel took the save edge without executing the source marker.
+    // The admitted low instruction debits one before its trace or guest work:
+    //   %one = llvm.mlir.constant(1 : i64) : i64
+    //   %remaining = arith.subi %fuel, %one : i64
+    //   llvm.store %remaining, %fuelSlot : i64, !llvm.ptr
+    // High entry instead debits its verified chain length. Both paths can
+    // finish at zero without another checkpoint.
     Value callee = LLVM::LoadOp::create(builder, loc, ptr, target);
-    auto call = func::CallIndirectOp::create(builder, loc,
-                                             castValue(callee, stepType), args);
-    call->setAttr("srf4.musttail", builder.getUnitAttr());
-    func::ReturnOp::create(builder, loc);
+    callPoint(callee, fuel, options.metered ? constant(1, i64) : Value{}, args);
   }
   void makeStart() {
     auto &entry = lookup(program.getEntry());
@@ -457,7 +540,7 @@ private:
     setStatus(invocation, srf4_runtime::Status::Running);
     SmallVector<Value> incoming{invocation, point,  overflow,
                                 first,      second, castValue(pair, context)};
-    if (metered) {
+    if (options.metered) {
       // A replenished budget is checked before the pending instruction.
       func::CallOp::create(builder, loc, dispatcher, incoming);
     } else {
@@ -483,8 +566,9 @@ private:
                    4);
     value = insert(value, constant(guestArguments, i32), 5);
     value = insert(value, constant(lookup(program.getEntry()).id, i32), 6);
-    value =
-        insert(value, constant(metered ? srf4_runtime::Metered : 0, i32), 7);
+    uint32_t flags = (options.metered ? srf4_runtime::Metered : 0) |
+                     (options.mixed ? srf4_runtime::Mixed : 0);
+    value = insert(value, constant(flags, i32), 7);
     LLVM::ReturnOp::create(builder, loc, value);
     program->getParentOfType<ModuleOp>()->setAttr(
         "srf4.native_descriptor",
@@ -498,7 +582,7 @@ private:
   Type ptr, i32, i64, context;
   LLVM::LLVMStructType contextStruct, pointStruct;
   FunctionType stepType;
-  bool metered;
+  srf4::NativeOptions options;
   SmallVector<NativePoint> points;
   llvm::StringMap<size_t> pointIndices;
   func::FuncOp dispatcher, start, resume;
@@ -511,11 +595,21 @@ struct LowerNativeCPSPass
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerNativeCPSPass)
   LowerNativeCPSPass() = default;
   LowerNativeCPSPass(const LowerNativeCPSPass &other) : PassWrapper(other) {}
-  explicit LowerNativeCPSPass(bool enableFuel) { metered = enableFuel; }
+  explicit LowerNativeCPSPass(srf4::NativeOptions options) {
+    metered = options.metered;
+    mixed = options.mixed;
+    statistics = options.statistics;
+  }
   Option<bool> metered{
       *this, "metered",
       llvm::cl::desc("Debit one fuel unit per source instruction"),
       llvm::cl::init(false)};
+  Option<bool> mixed{*this, "mixed",
+                     llvm::cl::desc("Select affordable planned high blocks"),
+                     llvm::cl::init(false)};
+  Option<bool> statistics{*this, "statistics",
+                          llvm::cl::desc("Count admitted high-block entries"),
+                          llvm::cl::init(false)};
   StringRef getArgument() const final { return "srf4-lower-native-cps"; }
   StringRef getDescription() const final {
     return "Normalize CPS to a uniform native tail-call ABI";
@@ -527,7 +621,13 @@ struct LowerNativeCPSPass
   }
   void runOnOperation() override {
     ModuleOp module = getOperation();
+    if ((mixed || statistics) && !metered) {
+      module.emitError("mixed dispatch and statistics require metered mode");
+      return signalPassFailure();
+    }
     if (failed(srf4::verifyContinuationLayouts(module)))
+      return signalPassFailure();
+    if (mixed && failed(srf4::verifyHighBlocks(module)))
       return signalPassFailure();
     SmallVector<towerRuntime::ProgramOp> programs(
         module.getOps<towerRuntime::ProgramOp>());
@@ -542,13 +642,14 @@ struct LowerNativeCPSPass
       return signalPassFailure();
     }
     SymbolTable symbols(module);
-    NativeProgram(program, symbols, metered).lower();
+    NativeProgram(program, symbols, {metered, mixed, statistics}).lower();
   }
 };
 } // namespace
 
-std::unique_ptr<Pass> mlir::srf4::createLowerNativeCPSPass(bool metered) {
-  return std::make_unique<LowerNativeCPSPass>(metered);
+std::unique_ptr<Pass>
+mlir::srf4::createLowerNativeCPSPass(NativeOptions options) {
+  return std::make_unique<LowerNativeCPSPass>(options);
 }
 void mlir::srf4::registerLowerNativeCPSPass() {
   PassRegistration<LowerNativeCPSPass>();

@@ -19,7 +19,12 @@ class Pass;
 namespace mlir::srf4 {
 std::unique_ptr<Pass> createLowerToLLVMPass();
 void registerLowerToLLVMPass();
-std::unique_ptr<Pass> createLowerNativeCPSPass(bool metered = false);
+struct NativeOptions {
+  bool metered = false;
+  bool mixed = false;
+  bool statistics = false;
+};
+std::unique_ptr<Pass> createLowerNativeCPSPass(NativeOptions options = {});
 void registerLowerNativeCPSPass();
 } // namespace mlir::srf4
 

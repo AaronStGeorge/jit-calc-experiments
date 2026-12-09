@@ -1,4 +1,4 @@
-# Slow roll Fibonacci 4: Meter continuations with exact instruction fuel
+# Slow roll Fibonacci 4: Select affordable high or low blocks
 
 This experimental slice uses the existing Fibonacci Wasm fixture and the
 LLVM pin from `vibesperimentation`. Guest memory/global accesses, general Wasm
@@ -43,6 +43,10 @@ Resume rejects invalid state or a point belonging to another program.
 `--budgets=0,0,29,1 --arg=1` gives successive replacement budgets to one
 invocation. Zero fuel preserves the pending instruction; the final unit can
 finish immediately. Original input is retained across resumes.
+
+`--dispatch=mixed` with budgets admits bounded high chains when their complete
+cost fits. Otherwise the same canonical point executes one instruction.
+`--runtime-stats` exposes admitted high entries for a small selection check.
 
 The driver owns entry selection, unreachable-block cleanup, upstream pass
 pipelines, LLVM export, and JIT setup. The first piece adds one library pass,

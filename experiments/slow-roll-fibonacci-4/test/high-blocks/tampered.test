@@ -1,0 +1,7 @@
+# Native lowering recomputes the plan, including forbidden extra high entries.
+# RUN: jit-calc-opt %S/repeat.mlir --srf4-plan-continuation-layouts --srf4-plan-high-blocks > %t.plan
+# RUN: sed 's/srf4.high_planned/srf4.high_planned = false/' %t.plan | not jit-calc-opt --srf4-lower-native-cps='metered=true mixed=true' 2>&1 | FileCheck %s --check-prefix=MARKER
+# RUN: sed 's/srf4.high_chain = \[@root, @a, @b\]/srf4.high_chain = [@root, @b]/' %t.plan | not jit-calc-opt --srf4-lower-native-cps='metered=true mixed=true' 2>&1 | FileCheck %s --check-prefix=CHAIN
+# RUN: sed 's/srf4.administrative/srf4.administrative, srf4.high_chain = [@root, @a]/' %t.plan | not jit-calc-opt --srf4-lower-native-cps='metered=true mixed=true' 2>&1 | FileCheck %s --check-prefix=CHAIN
+# MARKER: missing or invalid high-block plan marker
+# CHAIN: high chain does not match the computed plan
