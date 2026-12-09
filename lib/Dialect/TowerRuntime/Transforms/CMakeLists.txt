@@ -1,6 +1,7 @@
 # Build the MLIR transforms for TowerRuntime player code.
 add_mlir_dialect_library(TowerRuntimeTransforms
         VerifyPromotedLocals.cpp
+        CPSToFunctions.cpp
         CreateShimFunction.cpp
         InstrumentWasmBudget.cpp
         ThreadTowerRuntimeContext.cpp
@@ -13,6 +14,8 @@ add_mlir_dialect_library(TowerRuntimeTransforms
         MLIRTowerRuntimePassesIncGen
 
         LINK_LIBS PUBLIC
+        MLIRArithDialect
+        MLIRControlFlowDialect
         MLIRControlFlowInterfaces
         MLIRIR
         MLIRInferTypeOpInterface

@@ -1,4 +1,4 @@
-# Slow roll Fibonacci 4: Promote locals and check for remaining memory
+# Slow roll Fibonacci 4: Define explicit scalar CPS and typed lowering
 
 This experimental slice uses the existing Fibonacci Wasm fixture and the
 LLVM pin from `vibesperimentation`. Guest memory/global accesses, general Wasm
@@ -12,6 +12,10 @@ build/bin/srf4-driver --arg=5
 
 The call returns `5`. `--emit=import|raised|promoted|prepared|llvm-ir` inspects
 the implemented stages.
+
+Explicit CPS programs can be checked and lowered with `jit-calc-opt
+--srf4-cps-to-functions`. Points declare ordered inputs, bodies are isolated,
+and transfers forward those payloads.
 
 The driver owns entry selection, unreachable-block cleanup, upstream pass
 pipelines, LLVM export, and JIT setup. The first piece adds one library pass,

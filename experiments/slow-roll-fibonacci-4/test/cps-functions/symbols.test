@@ -1,0 +1,18 @@
+# Collision resolution must update calls while preserving public names and visibility.
+# RUN: jit-calc-opt %S/symbols.mlir --srf4-cps-to-functions | FileCheck %s
+
+# CHECK-LABEL: func.func @guest__entry_impl(%{{.*}}: i32) -> i32
+# CHECK: func.func private @[[IMPL:guest__entry_impl_[0-9]+]]() -> i32
+# CHECK: arith.constant 42 : i32
+# CHECK-LABEL: func.func @guest() -> i32
+# CHECK: call @[[IMPL]]() : () -> i32
+# CHECK-LABEL: func.func private @second__entry_impl() -> i32
+# CHECK: call @second__done_impl(%{{.*}}) : (i32) -> i32
+# CHECK-LABEL: func.func private @second__done_impl(%{{.*}}: i32) -> i32
+# CHECK-LABEL: func.func private @second() -> i32
+# CHECK: call @second__entry_impl() : () -> i32
+# CHECK-LABEL: func.func private @empty_chain__entry_impl() -> i32
+# CHECK: call @empty_chain__done_impl() : () -> i32
+# CHECK-LABEL: func.func private @empty_chain__done_impl() -> i32
+# CHECK-LABEL: func.func @empty_chain() -> i32
+# CHECK: call @empty_chain__entry_impl() : () -> i32

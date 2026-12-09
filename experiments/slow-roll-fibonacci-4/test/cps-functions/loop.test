@@ -1,0 +1,30 @@
+# Backedges become calls with simultaneous updated operands and forwarded results.
+# RUN: jit-calc-opt %S/loop.mlir --srf4-cps-to-functions | FileCheck %s
+
+# CHECK-NOT: tower_runtime.
+# CHECK-LABEL: func.func private @sum__entry_impl(
+# CHECK-SAME: %[[N:.*]]: i32) -> i32
+# CHECK: %[[ZERO:.*]] = arith.constant 0 : i32
+# CHECK-NEXT: %[[ENTER:.*]] = call @sum__loop_impl(%[[N]], %[[ZERO]]) : (i32, i32) -> i32
+# CHECK-NEXT: return %[[ENTER]] : i32
+# CHECK-LABEL: func.func private @sum__loop_impl(
+# CHECK-SAME: %[[N:.*]]: i32, %[[S:.*]]: i32) -> i32
+# CHECK: cf.cond_br
+# CHECK: %[[BODY:.*]] = call @sum__body_impl(%[[N]], %[[S]]) : (i32, i32) -> i32
+# CHECK-NEXT: return %[[BODY]] : i32
+# CHECK: %[[DONE:.*]] = call @sum__done_impl(%[[S]]) : (i32) -> i32
+# CHECK-NEXT: return %[[DONE]] : i32
+# CHECK-LABEL: func.func private @sum__body_impl(
+# CHECK-SAME: %[[N:.*]]: i32, %[[S:.*]]: i32) -> i32
+# CHECK: %[[NEXT:.*]] = arith.subi %[[N]],
+# CHECK-NEXT: %[[ADDED:.*]] = arith.addi %[[S]], %[[N]] : i32
+# CHECK-NEXT: %[[BACK:.*]] = call @sum__loop_impl(%[[NEXT]], %[[ADDED]]) : (i32, i32) -> i32
+# CHECK-NEXT: return %[[BACK]] : i32
+# CHECK-LABEL: func.func private @sum__done_impl(
+# CHECK-SAME: %[[S:.*]]: i32) -> i32
+# CHECK-NEXT: return %[[S]] : i32
+# CHECK-LABEL: func.func @sum(
+# CHECK-SAME: %[[N:.*]]: i32) -> i32
+# CHECK-NEXT: %[[RESULT:.*]] = call @sum__entry_impl(%[[N]]) : (i32) -> i32
+# CHECK-NEXT: return %[[RESULT]] : i32
+# CHECK-NOT: tower_runtime.

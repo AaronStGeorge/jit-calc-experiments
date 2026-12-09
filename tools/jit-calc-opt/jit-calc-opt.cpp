@@ -28,6 +28,7 @@ int main(int argc, char **argv) {
   mlir::towerRuntime::registerPasses();
   mlir::wasm::registerLowerWasm();
   mlir::srf4::registerVerifyPromotedLocalsPass();
+  mlir::srf4::registerCPSToFunctionsPass();
 
   mlir::DialectRegistry registry;
   registry.insert<mlir::wasm::WasmDialect>();
