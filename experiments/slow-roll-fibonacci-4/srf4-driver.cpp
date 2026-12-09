@@ -1,4 +1,4 @@
-// Promote the Fibonacci locals to scalar SSA and execute the prepared CFG.
+// Inspect and execute the Fibonacci CPS pipeline stages.
 
 #include "jit-calc-mlir/Conversion/Passes.h"
 #include "jit-calc-mlir/Dialect/TowerRuntime/IR/TowerRuntimeDialect.h"
@@ -51,8 +51,17 @@ using namespace mlir;
 using namespace llvm;
 
 namespace {
-enum class Stage { Run, Import, Raised, Promoted, Prepared, LLVMIR };
-enum class Backend { Direct };
+enum class Stage {
+  Run,
+  Import,
+  Raised,
+  Promoted,
+  Prepared,
+  CPS,
+  Functions,
+  LLVMIR
+};
+enum class Backend { Direct, CPS };
 // Select the scalar entry before raising unused declarations into initializers.
 LogicalResult selectEntry(ModuleOp module, StringRef name) {
   auto entry = module.lookupSymbol<wasmssa::FuncOp>(name);
@@ -134,7 +143,20 @@ LogicalResult prepare(ModuleOp module, Stage stage, Backend backend,
   pm.addPass(srf4::createVerifyPromotedLocalsPass());
   if (failed(pm.run(module)))
     return failure();
-  return success();
+  if (stage == Stage::Prepared)
+    return success();
+  if (backend == Backend::Direct && stage != Stage::CPS &&
+      stage != Stage::Functions)
+    return success();
+  pm.clear();
+  pm.addPass(srf4::createOutlineCPSPass());
+  if (failed(pm.run(module)))
+    return failure();
+  if (stage == Stage::CPS)
+    return success();
+  pm.clear();
+  pm.addPass(srf4::createCPSToFunctionsPass());
+  return pm.run(module);
 }
 
 LogicalResult runNative(std::unique_ptr<llvm::Module> &module,
@@ -178,12 +200,15 @@ int main(int argc, char **argv) {
           clEnumValN(Stage::Raised, "raised", "Raised CFG"),
           clEnumValN(Stage::Promoted, "promoted", "Promoted local slots"),
           clEnumValN(Stage::Prepared, "prepared", "Local promotion checked"),
+          clEnumValN(Stage::CPS, "cps", "Logical CPS"),
+          clEnumValN(Stage::Functions, "functions", "Materialized functions"),
           clEnumValN(Stage::LLVMIR, "llvm-ir", "Native LLVM IR")),
       cl::init(Stage::Run), cl::cat(category));
   cl::opt<Backend> backend(
       "run", cl::desc("Native execution path"),
-      cl::values(clEnumValN(Backend::Direct, "direct", "Prepared CFG")),
-      cl::init(Backend::Direct), cl::cat(category));
+      cl::values(clEnumValN(Backend::Direct, "direct", "Prepared CFG"),
+                 clEnumValN(Backend::CPS, "cps", "Ordinary CPS calls")),
+      cl::init(Backend::CPS), cl::cat(category));
 
   cl::opt<std::string> entry("entry", cl::desc("Exported scalar entry"),
                              cl::init("fib"), cl::cat(category));

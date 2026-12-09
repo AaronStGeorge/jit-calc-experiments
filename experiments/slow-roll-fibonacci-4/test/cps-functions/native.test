@@ -1,0 +1,8 @@
+# Compare outlined Fibonacci with the direct path on its branch and loop paths.
+# RUN: srf4-driver --run=direct --arg=5 > %t.direct
+# RUN: srf4-driver --run=cps --arg=5 > %t.cps
+# RUN: diff %t.direct %t.cps
+# RUN: FileCheck %s --match-full-lines < %t.cps
+# RUN: srf4-driver --run=cps --arg=0 | FileCheck %s --check-prefix=ZERO --match-full-lines
+# CHECK: 5
+# ZERO: 0

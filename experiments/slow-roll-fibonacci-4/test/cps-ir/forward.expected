@@ -1,0 +1,20 @@
+// Canonical comparison target for the executed pass comment in OutlineCPS.cpp.
+module {
+  tower_runtime.program @forward : (i32) -> i32 entry(@bb0) {
+    tower_runtime.point @bb0 : (i32) -> ()
+    tower_runtime.point @bb1 : (i32) -> ()
+    tower_runtime.point @bb2 : (i32) -> ()
+    tower_runtime.block @bb0_impl entry(@bb0) {
+    ^bb0(%x: i32):
+      tower_runtime.yield @bb1(%x : i32)
+    }
+    tower_runtime.block @bb1_impl entry(@bb1) {
+    ^bb0(%x: i32):
+      tower_runtime.yield @bb2(%x : i32)
+    }
+    tower_runtime.block @bb2_impl entry(@bb2) {
+    ^bb0(%x: i32):
+      tower_runtime.finish %x : i32
+    }
+  }
+}
