@@ -41,6 +41,7 @@ struct Invocation {
   uint32_t stopAtDispatch = 0;
   const ProgramDescriptor *program = nullptr;
   uint64_t fuel = 0;
+  uint64_t highEntries = 0;
 };
 
 // Opaque code addresses: the internal LLVM aggregate ABI is not a C++ call ABI.
@@ -49,7 +50,7 @@ using Start = void (*)(Invocation *, const uint32_t *);
 using Resume = void (*)(Invocation *);
 
 enum PointFlags : uint32_t { Administrative = 1, Instruction = 2 };
-enum ProgramFlags : uint32_t { Metered = 1 };
+enum ProgramFlags : uint32_t { Metered = 1, Mixed = 2 };
 
 // Generated code and the host share these read-only descriptor layouts. Source
 // IDs are meaningful only when the Instruction flag is present. The host
@@ -60,6 +61,8 @@ struct PointDescriptor {
   uint32_t scalarWords;
   uint32_t flags;
   uint64_t instructionId;
+  NativeCode highBlock;
+  uint32_t highCost;
 };
 
 struct ProgramDescriptor {
@@ -90,13 +93,16 @@ static_assert(offsetof(Invocation, inline1) == 40);
 static_assert(offsetof(Invocation, stopAtDispatch) == 44);
 static_assert(offsetof(Invocation, program) == 48);
 static_assert(offsetof(Invocation, fuel) == 56);
-static_assert(sizeof(Invocation) == 64);
+static_assert(offsetof(Invocation, highEntries) == 64);
+static_assert(sizeof(Invocation) == 72);
 static_assert(std::is_standard_layout_v<PointDescriptor>);
 static_assert(offsetof(PointDescriptor, block) == 0);
 static_assert(offsetof(PointDescriptor, scalarWords) == 8);
 static_assert(offsetof(PointDescriptor, flags) == 12);
 static_assert(offsetof(PointDescriptor, instructionId) == 16);
-static_assert(sizeof(PointDescriptor) == 24);
+static_assert(offsetof(PointDescriptor, highBlock) == 24);
+static_assert(offsetof(PointDescriptor, highCost) == 32);
+static_assert(sizeof(PointDescriptor) == 40);
 static_assert(std::is_standard_layout_v<ProgramDescriptor>);
 static_assert(offsetof(ProgramDescriptor, start) == 0);
 static_assert(offsetof(ProgramDescriptor, resume) == 8);

@@ -62,6 +62,7 @@ enum class Stage {
 };
 enum class Backend { Direct, CPS, Hybrid };
 enum class Granularity { Block, Instruction };
+enum class Dispatch { Fine, Mixed };
 // Select the scalar entry before raising unused declarations into initializers.
 LogicalResult selectEntry(ModuleOp module, StringRef name) {
   auto entry = module.lookupSymbol<wasmssa::FuncOp>(name);
@@ -120,7 +121,7 @@ std::unique_ptr<llvm::Module> compileToLLVMIR(ModuleOp module,
 
 LogicalResult prepare(ModuleOp module, Stage stage, Backend backend,
                       StringRef entry, Granularity granularity,
-                      bool withContext, bool metered) {
+                      bool withContext, srf4::NativeOptions nativeOptions) {
   if (stage == Stage::Import)
     return success();
   if (failed(selectEntry(module, entry)))
@@ -160,6 +161,8 @@ LogicalResult prepare(ModuleOp module, Stage stage, Backend backend,
   pm.addPass(srf4::createOutlineCPSPass());
   if (backend == Backend::Hybrid) {
     pm.addPass(srf4::createPlanContinuationLayoutsPass());
+    if (nativeOptions.mixed)
+      pm.addPass(srf4::createPlanHighBlocksPass());
   }
   if (failed(pm.run(module)))
     return failure();
@@ -167,7 +170,7 @@ LogicalResult prepare(ModuleOp module, Stage stage, Backend backend,
     return success();
   pm.clear();
   pm.addPass(backend == Backend::Hybrid
-                 ? srf4::createLowerNativeCPSPass(metered)
+                 ? srf4::createLowerNativeCPSPass(nativeOptions)
                  : srf4::createCPSToFunctionsPass());
   return pm.run(module);
 }
@@ -294,6 +297,8 @@ LogicalResult runNative(std::unique_ptr<llvm::Module> &module,
         (*state)["status"] = finished ? "finished" : "suspended";
         (*state)["budget"] = budget;
         (*state)["fuel"] = saved.fuel;
+        if (statistics)
+          (*state)["high_entries"] = saved.highEntries;
         if (finished)
           (*state)["result"] = saved.result;
         ticks.push_back(std::move(*state));
@@ -326,6 +331,8 @@ LogicalResult runNative(std::unique_ptr<llvm::Module> &module,
     if (statistics) {
       output["overflow_words"] = program->overflowWords;
       output["overflow_allocations"] = execution.overflowAllocations();
+      if (!budgets.empty())
+        output["high_entries"] = saved.highEntries;
     }
   } else {
     using Adapter = uint32_t (*)(uint32_t, srf4_runtime::Context *);
@@ -376,7 +383,12 @@ int main(int argc, char **argv) {
                  clEnumValN(Granularity::Instruction, "instruction",
                             "Shared instruction charges")),
       cl::init(Granularity::Block), cl::cat(category));
-
+  cl::opt<Dispatch> dispatch(
+      "dispatch", cl::desc("Metered dispatch strategy"),
+      cl::values(
+          clEnumValN(Dispatch::Fine, "fine", "Instruction blocks"),
+          clEnumValN(Dispatch::Mixed, "mixed", "Affordable high blocks")),
+      cl::init(Dispatch::Fine), cl::cat(category));
   cl::opt<std::string> entry("entry", cl::desc("Exported scalar entry"),
                              cl::init("fib"), cl::cat(category));
   cl::opt<std::string> argumentText("arg", cl::desc("One i32 argument"),
@@ -387,9 +399,9 @@ int main(int argc, char **argv) {
   cl::opt<bool> observeContext(
       "observe-context", cl::desc("Report instruction count; implies context"),
       cl::init(false), cl::cat(category));
-  cl::opt<bool> statistics("runtime-stats",
-                           cl::desc("Report overflow allocation"),
-                           cl::init(false), cl::cat(category));
+  cl::opt<bool> statistics(
+      "runtime-stats", cl::desc("Report overflow allocation and high entries"),
+      cl::init(false), cl::cat(category));
   cl::opt<bool> step("step-instructions",
                      cl::desc("Return and resume at each instruction"),
                      cl::init(false), cl::cat(category));
@@ -409,6 +421,10 @@ int main(int argc, char **argv) {
     inputFilename = SRF4_DEFAULT_WASM;
   bool hasBudgets = budgetsText.getNumOccurrences() != 0;
   bool metered = hasBudgets;
+  if (dispatch.getNumOccurrences() && !metered) {
+    errs() << "srf4-driver: --dispatch requires --budgets\n";
+    return 1;
+  }
   if (hasBudgets && step) {
     errs() << "srf4-driver: --budgets conflicts with --step-instructions\n";
     return 1;
@@ -478,7 +494,9 @@ int main(int argc, char **argv) {
   bool withContext =
       withContextOption || observeContext || backend == Backend::Hybrid;
   if (failed(prepare(*module, stage, backend, entry, granularity, withContext,
-                     metered)))
+                     {.metered = metered,
+                      .mixed = dispatch == Dispatch::Mixed,
+                      .statistics = statistics && metered})))
     return 1;
   auto output = openOutputFile(outputFilename, &error);
   if (!output) {
