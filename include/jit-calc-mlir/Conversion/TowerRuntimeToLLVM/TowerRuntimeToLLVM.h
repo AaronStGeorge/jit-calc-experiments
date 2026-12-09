@@ -1,3 +1,4 @@
+// Declare TowerRuntime-to-LLVM conversion passes.
 #ifndef JIT_CALC_EXPERIMENTS_CONVERSION_TOWERRUNTIMETOLLVM_TOWERRUNTIMETOLLVM_H
 #define JIT_CALC_EXPERIMENTS_CONVERSION_TOWERRUNTIMETOLLVM_TOWERRUNTIMETOLLVM_H
 
@@ -14,5 +15,10 @@ class Pass;
 #include "jit-calc-mlir/Conversion/Passes.h.inc"
 
 } // namespace mlir
+
+namespace mlir::srf4 {
+std::unique_ptr<Pass> createLowerToLLVMPass();
+void registerLowerToLLVMPass();
+} // namespace mlir::srf4
 
 #endif // JIT_CALC_EXPERIMENTS_CONVERSION_TOWERRUNTIMETOLLVM_TOWERRUNTIMETOLLVM_H

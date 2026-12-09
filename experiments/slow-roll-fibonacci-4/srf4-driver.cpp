@@ -3,10 +3,7 @@
 #include "jit-calc-mlir/Conversion/Passes.h"
 #include "jit-calc-mlir/Dialect/TowerRuntime/IR/TowerRuntimeDialect.h"
 #include "jit-calc-mlir/Dialect/TowerRuntime/Transforms/Passes.h"
-#include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
-#include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
-#include "mlir/Conversion/FuncToLLVM/ConvertFuncToLLVMPass.h"
-#include "mlir/Conversion/ReconcileUnrealizedCasts/ReconcileUnrealizedCasts.h"
+#include "jit-calc-mlir/Runtime/Continuation.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -85,33 +82,12 @@ void pruneUnreachableCFG(ModuleOp module) {
     (void)eraseUnreachableBlocks(rewriter, function->getRegions());
 }
 
-// Charge/checkpoint markers have served their grouping purpose. Context
-// increments are already explicit; checkpoints carry no additional charge.
-static void eraseInstructionMarkers(ModuleOp module) {
-  SmallVector<Operation *> markers;
-  module.walk([&](Operation *op) {
-    if (isa<towerRuntime::ChargeOp, towerRuntime::CheckpointOp>(op))
-      markers.push_back(op);
-  });
-  for (Operation *marker : markers)
-    marker->erase();
-}
-
 std::unique_ptr<llvm::Module> compileToLLVMIR(ModuleOp module,
                                               llvm::LLVMContext &llvmContext) {
   // The caller supplies the verified, pruned prepared CFG or its materialized
   // CPS functions. Reachability cleanup belongs to preparation, before mem2reg.
-
-  eraseInstructionMarkers(module);
   mlir::PassManager pm(module.getContext());
-  // Convert the supported dialects explicitly. The generic ConvertToLLVM
-  // pass queries conversion interfaces on every loaded dialect, including
-  // unrelated dialects loaded by raising and promotion. These standard passes
-  // depend only on the supported IR and introduce no optimization or inlining.
-  pm.addPass(createArithToLLVMConversionPass());
-  pm.addPass(createConvertControlFlowToLLVMPass());
-  pm.addPass(createConvertFuncToLLVMPass());
-  pm.addPass(createReconcileUnrealizedCastsPass());
+  pm.addPass(srf4::createLowerToLLVMPass());
   if (failed(pm.run(module)))
     return nullptr;
 
@@ -119,7 +95,7 @@ std::unique_ptr<llvm::Module> compileToLLVMIR(ModuleOp module,
   if (!llvmModule)
     return nullptr;
   llvmModule->setTargetTriple(llvm::Triple(llvm::sys::getProcessTriple()));
-  // Keep the reference functions uninlined and without optional tail calls.
+  // Exercise ordinary typed calls without optimizer-driven tail conversion.
   for (llvm::Function &function : *llvmModule) {
     if (function.isDeclaration())
       continue;
@@ -134,7 +110,7 @@ std::unique_ptr<llvm::Module> compileToLLVMIR(ModuleOp module,
 }
 
 LogicalResult prepare(ModuleOp module, Stage stage, Backend backend,
-                      StringRef entry) {
+                      StringRef entry, bool withContext) {
   if (stage == Stage::Import)
     return success();
   if (failed(selectEntry(module, entry)))
@@ -155,6 +131,11 @@ LogicalResult prepare(ModuleOp module, Stage stage, Backend backend,
   if (stage == Stage::Promoted)
     return success();
   pm.clear();
+  if (withContext) {
+    towerRuntime::ThreadTowerRuntimeContextOptions options;
+    options.preserveBudgetMarkers = true;
+    pm.addPass(towerRuntime::createThreadTowerRuntimeContext(options));
+  }
   pm.addPass(srf4::createVerifyPromotedLocalsPass());
   if (failed(pm.run(module)))
     return failure();
@@ -174,18 +155,58 @@ LogicalResult prepare(ModuleOp module, Stage stage, Backend backend,
   return pm.run(module);
 }
 
-LogicalResult runNative(std::unique_ptr<llvm::Module> &module,
-                        std::unique_ptr<LLVMContext> &context, StringRef entry,
-                        uint32_t argument, raw_ostream &out) {
-  // Retain Module-before-LLVMContext destruction on early validation failures.
-  auto *i32 = llvm::Type::getInt32Ty(*context);
-  auto *function = module->getFunction(entry);
-  if (!function || function->isDeclaration() ||
-      function->getFunctionType() !=
-          llvm::FunctionType::get(i32, {i32}, false)) {
+FailureOr<std::string> addHostAdapter(llvm::Module &module, StringRef entryName,
+                                      bool withContext) {
+  LLVMContext &context = module.getContext();
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *ptr = llvm::PointerType::getUnqual(context);
+  auto *contextType =
+      llvm::StructType::get(context, {ptr, llvm::Type::getInt64Ty(context)});
+  SmallVector<llvm::Type *> guestInputs{i32};
+  llvm::Type *resultType = i32;
+  if (withContext) {
+    guestInputs.push_back(contextType);
+    resultType = llvm::StructType::get(context, {i32, contextType});
+  }
+  auto *entry = module.getFunction(entryName);
+  auto *guestType = llvm::FunctionType::get(resultType, guestInputs, false);
+  if (!entry || entry->isDeclaration() ||
+      entry->getFunctionType() != guestType) {
     errs() << "srf4-driver: native entry requires one i32 input and result\n";
     return failure();
   }
+  auto *adapter = llvm::Function::Create(
+      llvm::FunctionType::get(i32, {i32, ptr}, false),
+      llvm::GlobalValue::ExternalLinkage, "__srf4_host_adapter", module);
+  adapter->addFnAttr(llvm::Attribute::NoInline);
+  adapter->addFnAttr("disable-tail-calls", "true");
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", adapter));
+  SmallVector<llvm::Value *> arguments{adapter->getArg(0)};
+  if (withContext)
+    arguments.push_back(builder.CreateLoad(contextType, adapter->getArg(1)));
+  auto *result = builder.CreateCall(guestType, entry, arguments);
+  result->setTailCallKind(llvm::CallInst::TCK_NoTail);
+  if (withContext) {
+    builder.CreateStore(builder.CreateExtractValue(result, 1),
+                        adapter->getArg(1));
+    builder.CreateRet(builder.CreateExtractValue(result, 0));
+  } else {
+    builder.CreateRet(result);
+  }
+  if (llvm::verifyModule(module, &errs()))
+    return failure();
+  return adapter->getName().str();
+}
+
+LogicalResult runNative(std::unique_ptr<llvm::Module> &module,
+                        std::unique_ptr<LLVMContext> &context, StringRef entry,
+                        uint32_t argument, bool withContext,
+                        bool observeContext, raw_ostream &out) {
+  // Retain Module-before-LLVMContext destruction on early validation failures.
+  auto adapter = addHostAdapter(*module, entry, withContext);
+  if (failed(adapter))
+    return failure();
   if (InitializeNativeTarget() || InitializeNativeTargetAsmPrinter()) {
     errs() << "srf4-driver: could not initialize the native LLVM target\n";
     return failure();
@@ -198,8 +219,25 @@ LogicalResult runNative(std::unique_ptr<llvm::Module> &module,
                        .create());
   check(jit->addIRModule(
       orc::ThreadSafeModule(std::move(module), std::move(context))));
-  auto invoke = check(jit->lookup(entry)).toPtr<uint32_t (*)(uint32_t)>();
-  out << invoke(argument) << '\n';
+  srf4_runtime::InstanceState identity;
+  srf4_runtime::Context valueContext{&identity, 0};
+  using Adapter = uint32_t (*)(uint32_t, srf4_runtime::Context *);
+  uint32_t result;
+  result =
+      check(jit->lookup(*adapter)).toPtr<Adapter>()(argument, &valueContext);
+  if (valueContext.instance != &identity) {
+    errs() << "srf4-driver: returned context changed instance identity\n";
+    return failure();
+  }
+  json::Object output;
+  if (!observeContext) {
+    out << result << '\n';
+    return success();
+  }
+  output["result"] = result;
+  if (observeContext)
+    output["context_count"] = valueContext.observations;
+  out << formatv("{0}", json::Value(std::move(output))) << '\n';
   return success();
 }
 
@@ -229,6 +267,12 @@ int main(int argc, char **argv) {
                              cl::init("fib"), cl::cat(category));
   cl::opt<std::string> argumentText("arg", cl::desc("One i32 argument"),
                                     cl::init("0"), cl::cat(category));
+  cl::opt<bool> withContextOption("with-context",
+                                  cl::desc("Thread an explicit value context"),
+                                  cl::init(false), cl::cat(category));
+  cl::opt<bool> observeContext(
+      "observe-context", cl::desc("Report instruction count; implies context"),
+      cl::init(false), cl::cat(category));
 
   cl::opt<std::string> outputFilename("o", cl::desc("Output file"),
                                       cl::init("-"), cl::cat(category));
@@ -269,7 +313,8 @@ int main(int argc, char **argv) {
   SourceMgrDiagnosticHandler diagnostics(source, &context);
   if (!module || failed(verify(*module)))
     return 1;
-  if (failed(prepare(*module, stage, backend, entry)))
+  bool withContext = withContextOption || observeContext;
+  if (failed(prepare(*module, stage, backend, entry, withContext)))
     return 1;
   auto output = openOutputFile(outputFilename, &error);
   if (!output) {
@@ -285,7 +330,7 @@ int main(int argc, char **argv) {
       llvmModule->print(output->os(), nullptr);
     else if (failed(runNative(llvmModule, llvmContext, entry,
                               static_cast<uint32_t>(signedArgument),
-                              output->os())))
+                              withContext, observeContext, output->os())))
       return 1;
   } else {
     module->print(output->os());

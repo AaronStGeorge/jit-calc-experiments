@@ -31,6 +31,7 @@ int main(int argc, char **argv) {
   mlir::srf4::registerCPSToFunctionsPass();
   mlir::srf4::registerOutlineCPSPass();
   mlir::srf4::registerIdentifyChargesPass();
+  mlir::srf4::registerLowerToLLVMPass();
 
   mlir::DialectRegistry registry;
   registry.insert<mlir::wasm::WasmDialect>();

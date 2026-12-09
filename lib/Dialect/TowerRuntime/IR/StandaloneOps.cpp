@@ -20,7 +20,29 @@ bool isScalarType(Type type) {
   return type.isSignlessInteger(1) || type.isSignlessInteger(32);
 }
 
-bool isPayloadType(Type type) { return isScalarType(type); }
+bool isContextType(Type type) { return isa<ContextType>(type); }
+
+bool isPayloadType(Type type) {
+  return isScalarType(type) || isContextType(type);
+}
+
+bool hasContext(ProgramOp program) {
+  auto inputs = program.getFunctionType().getInputs();
+  return !inputs.empty() && isContextType(inputs.back());
+}
+
+LogicalResult verifyContextPayload(Operation *from, TypeRange types,
+                                   bool contextful, bool required) {
+  unsigned count = llvm::count_if(types, isContextType);
+  if (!contextful && count)
+    return from->emitOpError(
+        "context-free programs cannot carry context payloads");
+  if (contextful && ((required && count != 1) || count > 1 ||
+                     (count && !isContextType(types.back()))))
+    return from->emitOpError(
+        "context payload requires one trailing context value");
+  return success();
+}
 
 // Keep arithmetic in the same trap-free scalar subset as the prepared CFG
 // boundary. Memory-effect freedom alone also admits division and remainder,
@@ -64,11 +86,22 @@ LogicalResult verifyPayload(Operation *from, FlatSymbolRefAttr reference,
 
 LogicalResult ProgramOp::verify() {
   auto type = getFunctionType();
-  if (type.getNumResults() != 1 || !type.getResult(0).isSignlessInteger(32) ||
-      !llvm::all_of(type.getInputs(),
+  auto inputs = type.getInputs();
+  auto results = type.getResults();
+  unsigned inputContexts = llvm::count_if(inputs, isContextType);
+  unsigned resultContexts = llvm::count_if(results, isContextType);
+  if (inputContexts || resultContexts) {
+    if (inputContexts != 1 || resultContexts != 1 ||
+        !isContextType(inputs.back()) || !isContextType(results.back()))
+      return emitOpError("context must be a single trailing input and result");
+    inputs = inputs.drop_back();
+    results = results.drop_back();
+  }
+  if (results.size() != 1 || !results.front().isSignlessInteger(32) ||
+      !llvm::all_of(inputs,
                     [](Type input) { return input.isSignlessInteger(32); }))
-    return emitOpError(
-        "requires an i32-input, single-i32-result guest signature");
+    return emitOpError("requires an i32-input, single-i32-result guest "
+                       "signature with optional trailing context");
   if (getBody().empty() || getBody().front().getNumArguments() != 0)
     return emitOpError("requires one body block without arguments");
   return success();
@@ -105,7 +138,11 @@ LogicalResult PointOp::verify() {
     return emitOpError(
         "point types declare inputs only; results belong to the program");
   if (!llvm::all_of(type.getInputs(), isPayloadType))
-    return emitOpError("payload requires i1/i32 scalar values");
+    return emitOpError("payload requires i1/i32 scalar values or context");
+  auto program = (*this)->getParentOfType<ProgramOp>();
+  if (failed(verifyContextPayload(*this, type.getInputs(), hasContext(program),
+                                  /*required=*/true)))
+    return failure();
   return success();
 }
 
@@ -118,9 +155,16 @@ LogicalResult BlockOp::verify() {
   if (body.empty() || !isa<YieldOp, CondYieldOp, FinishOp>(body.back()))
     return emitOpError(
         "requires yield, cond_yield, or finish as its terminator");
+  bool contextful = hasContext((*this)->getParentOfType<ProgramOp>());
   for (Operation &operation : body.without_terminator()) {
     if (isa<ChargeOp, CheckpointOp>(operation))
       continue;
+    if (isa<IncrementCountOp>(operation)) {
+      if (!contextful)
+        return operation.emitOpError(
+            "context update requires a context-bearing program");
+      continue;
+    }
     if (!isSupportedComputation(operation) || operation.getNumRegions() != 0 ||
         operation.getNumSuccessors() != 0 || !isMemoryEffectFree(&operation))
       return operation.emitOpError("CPS bodies require supported regionless, "
