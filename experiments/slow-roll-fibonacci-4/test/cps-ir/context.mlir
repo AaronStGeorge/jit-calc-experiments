@@ -1,6 +1,8 @@
 // Context follows all scalar live-ins, including values used only after forwarders.
 // RUN: jit-calc-opt %s --srf4-outline-cps | FileCheck %s
+// RUN: jit-calc-opt %s --srf4-form-instruction-cfg --srf4-outline-cps | FileCheck %s --check-prefix=FINE
 // RUN: jit-calc-opt %s --srf4-outline-cps --srf4-cps-to-functions | FileCheck %s --check-prefix=FUNCTIONS
+// RUN: jit-calc-opt %s --srf4-form-instruction-cfg --srf4-outline-cps --srf4-cps-to-functions | FileCheck %s --check-prefix=FUNCTIONS
 
 // CHECK-LABEL: tower_runtime.program @context_forward
 // CHECK-SAME: (i32, !tower_runtime.ctx) -> (i32, !tower_runtime.ctx)
@@ -9,6 +11,10 @@
 // CHECK: tower_runtime.block @bb1_impl
 // CHECK: ^bb0(%[[VALUE:.*]]: i32, %[[CTX:.*]]: !tower_runtime.ctx):
 // CHECK: tower_runtime.yield @bb2(%[[VALUE]], %[[CTX]] : i32, !tower_runtime.ctx)
+// FINE-LABEL: tower_runtime.program @context_forward
+// FINE: tower_runtime.point @entry : (i32, !tower_runtime.ctx) -> ()
+// FINE: tower_runtime.point @i3 : (i32, !tower_runtime.ctx) -> ()
+// FINE: tower_runtime.point @i5 : (i32, !tower_runtime.ctx) -> ()
 // FUNCTIONS-LABEL: func.func @context_forward(
 // FUNCTIONS-SAME: !tower_runtime.ctx) -> (i32, !tower_runtime.ctx)
 // FUNCTIONS: call @context_forward__
@@ -35,6 +41,9 @@ func.func @context_forward(%x: i32, %ctx: !tower_runtime.ctx)
 // CHECK: %[[NEXTCTX:.*]] = tower_runtime.increment_count %[[IN]]
 // CHECK: %[[NEXTN:.*]] = arith.subi %[[N]]
 // CHECK: tower_runtime.cond_yield {{.*}}, @bb2(%[[SEED]], %[[NEXTCTX]] : i32, !tower_runtime.ctx), @bb1(%[[NEXTN]], %[[SEED]], %[[NEXTCTX]] : i32, i32, !tower_runtime.ctx)
+// FINE-LABEL: tower_runtime.program @context_loop
+// FINE: tower_runtime.point @i3 : (i32, i32, !tower_runtime.ctx) -> ()
+// FINE: tower_runtime.point @i9 : (i32, !tower_runtime.ctx) -> ()
 // FUNCTIONS-LABEL: func.func @context_loop(
 // FUNCTIONS-SAME: !tower_runtime.ctx) -> (i32, !tower_runtime.ctx)
 // FUNCTIONS: call @context_loop__

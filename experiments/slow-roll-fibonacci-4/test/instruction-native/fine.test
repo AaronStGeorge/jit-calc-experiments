@@ -1,0 +1,5 @@
+# Fine groups execute the same four-instruction increment.
+# REQUIRES: wat2wasm
+# RUN: %wat2wasm %S/steps.wat -o %t.wasm
+# RUN: %srf4_driver %t.wasm --entry=inc --arg=41 --run=cps --granularity=instruction | FileCheck %s
+# CHECK: 42

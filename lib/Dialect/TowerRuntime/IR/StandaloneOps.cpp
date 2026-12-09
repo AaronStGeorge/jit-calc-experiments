@@ -9,6 +9,8 @@
 
 #include "jit-calc-mlir/Dialect/TowerRuntime/IR/TowerRuntimeDialect.h"
 #include "jit-calc-mlir/Dialect/TowerRuntime/IR/TowerRuntimeOps.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringSwitch.h"
 
@@ -56,6 +58,44 @@ bool isSupportedComputation(Operation &operation) {
       .Default(false);
 }
 
+LogicalResult verifyInstructionId(Operation *from, Attribute attribute) {
+  auto id = dyn_cast_or_null<IntegerAttr>(attribute);
+  if (!id || !id.getType().isSignlessInteger(64) || id.getInt() < 0)
+    return from->emitOpError("srf4.instruction_id requires a nonnegative i64");
+  return success();
+}
+
+// Internal helper CFGs cannot loop without reaching another instruction point.
+// Check every block, including unreachable text in hand-authored programs.
+LogicalResult verifyAcyclicHelpers(BlockOp implementation) {
+  llvm::DenseMap<Block *, unsigned> incoming;
+  for (Block &block : implementation.getBody())
+    incoming[&block] = 0;
+  for (Block &block : implementation.getBody())
+    for (Block *successor : block.getSuccessors()) {
+      if (successor->getParent() != &implementation.getBody())
+        return implementation.emitOpError(
+            "helper branches must remain inside their implementation");
+      ++incoming[successor];
+    }
+  SmallVector<Block *> ready;
+  for (auto [block, count] : incoming)
+    if (count == 0)
+      ready.push_back(block);
+  unsigned visited = 0;
+  while (!ready.empty()) {
+    Block *block = ready.pop_back_val();
+    ++visited;
+    for (Block *successor : block->getSuccessors())
+      if (--incoming[successor] == 0)
+        ready.push_back(successor);
+  }
+  if (visited != incoming.size())
+    return implementation.emitOpError(
+        "instruction implementation contains a marker-free helper cycle");
+  return success();
+}
+
 PointOp lookupPoint(Operation *from, FlatSymbolRefAttr reference) {
   auto program = from->getParentOfType<ProgramOp>();
   if (auto ownProgram = dyn_cast<ProgramOp>(from))
@@ -85,6 +125,9 @@ LogicalResult verifyPayload(Operation *from, FlatSymbolRefAttr reference,
 } // namespace
 
 LogicalResult ProgramOp::verify() {
+  if ((*this)->hasAttr("srf4.instruction_granularity") &&
+      !(*this)->getAttrOfType<UnitAttr>("srf4.instruction_granularity"))
+    return emitOpError("srf4.instruction_granularity must be a unit attribute");
   auto type = getFunctionType();
   auto inputs = type.getInputs();
   auto results = type.getResults();
@@ -126,9 +169,18 @@ LogicalResult ProgramOp::verifyRegions() {
       return block.emitOpError("duplicate implementation of point ")
              << block.getPointAttr();
   }
-  for (auto point : getBody().front().getOps<PointOp>())
+  llvm::DenseSet<int64_t> instructionIds;
+  for (auto point : getBody().front().getOps<PointOp>()) {
     if (!implementations.contains(point))
       return point.emitOpError("has no block implementation");
+    if (auto id = point->getAttrOfType<IntegerAttr>("srf4.instruction_id"))
+      if (!instructionIds.insert(id.getInt()).second)
+        return point.emitOpError("duplicate instruction ID");
+  }
+  if ((*this)->hasAttr("srf4.instruction_granularity") &&
+      instructionIds.empty())
+    return emitOpError(
+        "instruction program requires at least one source point");
   return success();
 }
 
@@ -143,48 +195,114 @@ LogicalResult PointOp::verify() {
   if (failed(verifyContextPayload(*this, type.getInputs(), hasContext(program),
                                   /*required=*/true)))
     return failure();
+  bool instructions = program->hasAttr("srf4.instruction_granularity");
+  Attribute source = (*this)->getAttr("srf4.instruction_id");
+  Attribute administrative = (*this)->getAttr("srf4.administrative");
+  if (!instructions && (source || administrative))
+    return emitOpError(
+        "source and administrative points require instruction granularity");
+  if (instructions) {
+    if (static_cast<bool>(source) == static_cast<bool>(administrative))
+      return emitOpError(
+          "requires exactly one instruction or administrative identity");
+    if (administrative && !isa<UnitAttr>(administrative))
+      return emitOpError("srf4.administrative must be a unit attribute");
+    if (static_cast<bool>(administrative) !=
+        (getSymName() == program.getEntry()))
+      return emitOpError("only the program entry may be administrative");
+    if (source && failed(verifyInstructionId(*this, source)))
+      return failure();
+  }
   return success();
 }
 
 LogicalResult BlockOp::verify() {
   if (getBody().empty())
     return emitOpError("requires a nonempty implementation body");
-  Block &body = getBody().front();
-  if (failed(verifyPayload(*this, getPointAttr(), body.getArgumentTypes())))
+  auto program = (*this)->getParentOfType<ProgramOp>();
+  bool contextful = hasContext(program);
+  bool instructions = program->hasAttr("srf4.instruction_granularity");
+  if (!instructions && !llvm::hasSingleElement(getBody()))
+    return emitOpError("basic-block implementation requires one body block");
+  Block &entry = getBody().front();
+  if (failed(verifyPayload(*this, getPointAttr(), entry.getArgumentTypes())))
     return failure();
-  if (body.empty() || !isa<YieldOp, CondYieldOp, FinishOp>(body.back()))
-    return emitOpError(
-        "requires yield, cond_yield, or finish as its terminator");
-  bool contextful = hasContext((*this)->getParentOfType<ProgramOp>());
-  for (Operation &operation : body.without_terminator()) {
-    if (isa<ChargeOp, CheckpointOp>(operation))
-      continue;
-    if (isa<IncrementCountOp>(operation)) {
-      if (!contextful)
+  auto point = lookupPoint(*this, getPointAttr());
+  bool administrative = point->hasAttr("srf4.administrative");
+  unsigned markerCount = 0;
+  for (Block &body : getBody()) {
+    if (!llvm::all_of(body.getArgumentTypes(), isPayloadType))
+      return emitOpError("helper arguments require supported payload types");
+    // Internal exit blocks may capture the current context without arguments.
+    // Any explicit context argument still occupies the final payload position.
+    if (failed(verifyContextPayload(*this, body.getArgumentTypes(), contextful,
+                                    /*required=*/false)))
+      return failure();
+    if (body.empty() ||
+        (!isa<YieldOp, CondYieldOp, FinishOp>(body.back()) &&
+         !(instructions && isa<cf::BranchOp, cf::CondBranchOp>(body.back()))))
+      return emitOpError(
+          "requires yield, cond_yield, or finish as its terminator");
+    if (administrative && isa<FinishOp>(body.back()))
+      return emitOpError(
+          "administrative entry must transfer to an instruction point");
+    for (Operation &operation : body.without_terminator()) {
+      if (auto marker = dyn_cast<ChargeOp>(operation)) {
+        auto identity = marker->getAttr("srf4.instruction_id");
+        if (identity && failed(verifyInstructionId(marker, identity)))
+          return failure();
+        ++markerCount;
+        if (instructions && (&body != &entry || &operation != &entry.front() ||
+                             administrative ||
+                             identity != point->getAttr("srf4.instruction_id")))
+          return marker.emitOpError(
+              "must be the sole entry marker matching its instruction point");
+        continue;
+      }
+      if (isa<IncrementCountOp>(operation)) {
+        if (!contextful)
+          return operation.emitOpError(
+              "context update requires a context-bearing program");
+        continue;
+      }
+      if (!isSupportedComputation(operation) ||
+          operation.getNumRegions() != 0 || operation.getNumSuccessors() != 0 ||
+          !isMemoryEffectFree(&operation))
+        return operation.emitOpError("CPS bodies require supported regionless, "
+                                     "trap-free scalar computations");
+      if (!llvm::all_of(operation.getOperandTypes(), isScalarType) ||
+          !llvm::all_of(operation.getResultTypes(), isScalarType))
         return operation.emitOpError(
-            "context update requires a context-bearing program");
-      continue;
+            "CPS arithmetic requires scalar operands and results");
     }
-    if (!isSupportedComputation(operation) || operation.getNumRegions() != 0 ||
-        operation.getNumSuccessors() != 0 || !isMemoryEffectFree(&operation))
-      return operation.emitOpError("CPS bodies require supported regionless, "
-                                   "trap-free scalar computations");
-    if (!llvm::all_of(operation.getOperandTypes(), isScalarType) ||
-        !llvm::all_of(operation.getResultTypes(), isScalarType))
-      return operation.emitOpError(
-          "CPS arithmetic requires scalar operands and results");
+  }
+  if (instructions) {
+    if (markerCount != (administrative ? 0u : 1u))
+      return emitOpError("instruction body requires one entry marker; "
+                         "administrative entry requires none");
+    return verifyAcyclicHelpers(*this);
   }
   return success();
 }
 
 LogicalResult YieldOp::verify() {
-  return verifyPayload(*this, getDestAttr(), getArgs().getTypes());
+  if (failed(verifyPayload(*this, getDestAttr(), getArgs().getTypes())))
+    return failure();
+  if (lookupPoint(*this, getDestAttr())->hasAttr("srf4.administrative"))
+    return emitOpError("cannot transfer to the administrative entry");
+  return success();
 }
 
 LogicalResult CondYieldOp::verify() {
   if (failed(verifyPayload(*this, getTrueDestAttr(), getTrueArgs().getTypes())))
     return failure();
-  return verifyPayload(*this, getFalseDestAttr(), getFalseArgs().getTypes());
+  if (failed(
+          verifyPayload(*this, getFalseDestAttr(), getFalseArgs().getTypes())))
+    return failure();
+  if (lookupPoint(*this, getTrueDestAttr())->hasAttr("srf4.administrative") ||
+      lookupPoint(*this, getFalseDestAttr())->hasAttr("srf4.administrative"))
+    return emitOpError("cannot transfer to the administrative entry");
+  return success();
 }
 
 LogicalResult FinishOp::verify() {

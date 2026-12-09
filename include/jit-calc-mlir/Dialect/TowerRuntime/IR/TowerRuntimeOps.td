@@ -111,9 +111,8 @@ def TowerRuntime_PointOp
 
 def TowerRuntime_BlockOp
     : TowerRuntime_Op<"block", [SymbolName, SymbolVisibility, Symbol,
-                                IsolatedFromAbove, SingleBlock,
-                                HasParent<"ProgramOp">]> {
-  let summary = "An isolated straight-line implementation of a CPS point";
+                                IsolatedFromAbove, HasParent<"ProgramOp">]> {
+  let summary = "An isolated CPS implementation with optional internal helpers";
   let arguments = (ins SymbolNameAttr:$sym_name, FlatSymbolRefAttr:$point,
       OptionalAttr<StrAttr>:$sym_visibility);
   let regions = (region AnyRegion:$body);
